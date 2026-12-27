@@ -1,10 +1,10 @@
 from time import perf_counter
-
+import os
+from dotenv import load_dotenv
 from app.scanner_engine import scan_index
 from app.message_formatter import format_signal_message
 from app.telegram_notifier import send_telegram_message
-
-from app.database import initialize_database
+from app.database import BASE_DIR, initialize_database
 from app.models import SignalStatus
 
 from app.signal_repository import (
@@ -21,7 +21,13 @@ from app.signal_repository import (
 
 def main():
 
-    index = "XU030"
+    load_dotenv(BASE_DIR / ".env")
+
+    index = (
+        os.getenv("BIST_INDEX", "XU030")
+        .strip()
+        .upper()
+    ) or "XU030"
 
     start_time = perf_counter()
 
