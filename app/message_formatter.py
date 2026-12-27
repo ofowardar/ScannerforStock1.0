@@ -1,0 +1,83 @@
+from app.models import Signal, MACDValues
+
+
+STRATEGY_TITLES = {
+    "WMA_20_CROSSOVER": "WMA(20) YUKARI KESİŞİM",
+    "EMA_5_21_CROSSOVER": "EMA(5/21) YUKARI KESİŞİM"
+}
+
+
+def format_rsi(value: float | None) -> str:
+    """Format RSI value with its momentum status."""
+
+    if value is None:
+        return "⚫ Yetersiz veri"
+
+    if value > 50:
+        emoji = "🟢"
+    elif value < 50:
+        emoji = "🔴"
+    else:
+        emoji = "⚪"
+
+    return f"{emoji} {value:.2f}"
+
+
+def format_macd_status(value: float | None) -> str:
+    """Format MACD or histogram status."""
+
+    if value is None:
+        return "⚫ Yetersiz veri"
+
+    if value > 0:
+        return "🟢 Pozitif"
+
+    if value < 0:
+        return "🔴 Negatif"
+
+    return "⚪ Nötr"
+
+
+def format_macd(values: MACDValues | None) -> str:
+    """Format MACD line and histogram."""
+
+    if values is None:
+        values = MACDValues()
+
+    macd = format_macd_status(values.macd)
+    histogram = format_macd_status(values.histogram)
+
+    return f"MACD {macd} | Histogram {histogram}"
+
+
+def format_signal_message(signal: Signal) -> str:
+    """Convert a trading signal into a Telegram message."""
+
+    title = STRATEGY_TITLES.get(
+        signal.strategy,
+        signal.strategy
+    )
+
+    symbol = signal.symbol.removesuffix(".IS")
+    candle_date = signal.candle_date.strftime("%d.%m.%Y")
+
+    message = (
+        f"🚨 {title}\n"
+        f"#{symbol} | {signal.timeframe}\n"
+        "🟢 KAPANIŞ ONAYLANDI\n\n"
+
+        "📊 MTF RSI (14)\n"
+        f"Günlük: {format_rsi(signal.rsi_daily)}\n"
+        f"Haftalık: {format_rsi(signal.rsi_weekly)}\n"
+        f"Aylık: {format_rsi(signal.rsi_monthly)}\n\n"
+
+        "📈 MTF MACD (12,26,9)\n"
+        f"Günlük: {format_macd(signal.macd_daily)}\n"
+        f"Haftalık: {format_macd(signal.macd_weekly)}\n"
+        f"Aylık: {format_macd(signal.macd_monthly)}\n\n"
+
+        f"💰 Kapanış fiyatı: {signal.price:.2f} TL\n"
+        f"📅 Mum başlangıcı: {candle_date}"
+    )
+
+    return message

@@ -1,29 +1,57 @@
 from time import perf_counter
 
 from app.scanner_engine import scan_index
+from app.message_formatter import format_signal_message
+from app.telegram_notifier import send_telegram_message
 
 
-def main():
+send_telegram_message("Ayıp ettin mehmet abi ayarlarız onu da")
 
-    index = "XU030"
+# def main():
 
-    start_time = perf_counter()
+#     index = "XU030"
 
-    signals = scan_index(index)
+#     start_time = perf_counter()
+#     send_telegram_message(f"{index} Endeksi Taraması Başlatılıyor...")
+#     signals = scan_index(index)
 
-    elapsed_time = perf_counter() - start_time
+#     scan_elapsed_time = perf_counter() - start_time
 
-    print("\n" + "=" * 50)
-    print("SCAN COMPLETED")
-    print("=" * 50)
+#     sent_count = 0
+#     failed_count = 0
 
-    print(f"Index: {index}")
-    print(f"Total signals: {len(signals)}")
-    print(f"Elapsed time: {elapsed_time:.2f} seconds")
+#     for signal in signals:
 
-    for signal in signals:
-        print("\n", signal)
+#         message = format_signal_message(signal)
+
+#         try:
+#             success = send_telegram_message(message)
+
+#             if success:
+#                 sent_count += 1
+#                 print(f"[TELEGRAM SUCCESS] {signal.symbol}")
+#             else:
+#                 failed_count += 1
+#                 print(f"[TELEGRAM FAILED] {signal.symbol}")
+
+#         except ValueError as exc:
+#             failed_count += 1
+#             print(f"[TELEGRAM ERROR] {signal.symbol}: {exc}")
+
+#     total_elapsed_time = perf_counter() - start_time
+#     send_telegram_message(f"{index} Endeksi Taraması Başarıyla Tamamlandı...")
+
+#     print("\n" + "=" * 50)
+#     print("SCAN COMPLETED")
+#     print("=" * 50)
+
+#     print(f"Index: {index}")
+#     print(f"Total signals: {len(signals)}")
+#     print(f"Sent notifications: {sent_count}")
+#     print(f"Failed notifications: {failed_count}")
+#     print(f"Scan time: {scan_elapsed_time:.2f} seconds")
+#     print(f"Total time: {total_elapsed_time:.2f} seconds")
 
 
-if __name__ == "__main__":
-    main()
+# if __name__ == "__main__":
+#     main()
