@@ -1,30 +1,16 @@
 from app.symbol_provider import normalize_symbols,get_index_symbols
+import yfinance as yf
+from app.market_data_provider import fetch_yfinance_data
+import pandas as pd
 
-# symbols = [
-#     "thyao",
-#     " ASELS ",
-#     "AKBNK",
-#     "THYAO",
-#     "sise.IS",
-#     "",
-#     "   "
-# ]
+from app.market_data_provider import fetch_yfinance_data
 
-# expected = [
-#     "THYAO.IS",
-#     "ASELS.IS",
-#     "AKBNK.IS",
-#     "SISE.IS"
-# ]
+symbols = ["THYAO.IS", "INVALID.IS"]
 
-# assert normalize_symbols(symbols) == expected
-# print("All tests passed.")
-
-indexes = ["INVALID", "xu030 ", " "]
-
-for index in indexes:
+for symbol in symbols:
     try:
-        symbols = get_index_symbols(index)
-        print(f"{index.strip().upper()}: {len(symbols)} symbols found.")
+        data = fetch_yfinance_data(symbol)
+        print(f"{symbol}: {len(data)} candles fetched.")
+
     except ValueError as e:
         print(f"Error: {e}")
