@@ -26,7 +26,7 @@ from app.signal_repository import (
 
 @pytest.fixture
 def db_path(tmp_path, monkeypatch):
-
+    monkeypatch.setenv("BIST_INDEX", "XU030")
     path = tmp_path / "scanner.db"
 
     initialize_database(path)
@@ -839,3 +839,45 @@ def test_intrabar_end_to_end(
     app_main.main()
 
     assert notifier.call_count == 2
+
+@pytest.mark.parametrize(
+    "configured_index, expected_index",
+    [
+        ("XU030", "XU030"),
+        ("XU100", "XU100"),
+        ("XKTUM", "XKTUM"),
+        (" xu100 ", "XU100"),
+        ("", "XU030")
+    ]
+)
+def test_main_uses_configured_index(
+    db_path,
+    monkeypatch,
+    configured_index,
+    expected_index
+):
+    monkeypatch.setenv(
+        "BIST_INDEX",
+        configured_index
+    )
+
+    scanner = Mock(return_value=[])
+    notifier = Mock(return_value=True)
+
+    monkeypatch.setattr(
+        app_main,
+        "scan_index",
+        scanner
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_message",
+        notifier
+    )
+
+    app_main.main()
+
+    scanner.assert_called_once_with(expected_index)
+
+    notifier.assert_not_called()
