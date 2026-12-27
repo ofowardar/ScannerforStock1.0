@@ -3,14 +3,18 @@ from pathlib import Path
 from contextlib import contextmanager
 from typing import Iterator
 
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 DATABASE_DIR = BASE_DIR / "data"
 
 DATABASE_PATH = DATABASE_DIR / "scanner.db"
 
+
 @contextmanager
-def get_connection(db_path: Path = DATABASE_PATH) -> Iterator[sqlite3.Connection]:
+def get_connection(
+    db_path: Path = DATABASE_PATH
+) -> Iterator[sqlite3.Connection]:
     """Create and manage a SQLite database connection."""
 
     db_path = Path(db_path)
@@ -30,6 +34,7 @@ def get_connection(db_path: Path = DATABASE_PATH) -> Iterator[sqlite3.Connection
     try:
         yield connection
         connection.commit()
+
     except Exception:
         connection.rollback()
         raise
@@ -38,10 +43,43 @@ def get_connection(db_path: Path = DATABASE_PATH) -> Iterator[sqlite3.Connection
         connection.close()
 
 
-def initialize_database(db_path: Path = DATABASE_PATH) -> None:
-    """Initialize the database schema."""
+def migrate_signal_status(
+    connection: sqlite3.Connection
+) -> None:
+    """Add signal_status to existing signals tables."""
+
+    columns = connection.execute(
+        "PRAGMA table_info(signals)"
+    ).fetchall()
+
+    column_names = {
+        column["name"] for column in columns
+    }
+
+    if "signal_status" not in column_names:
+
+        connection.execute("""
+            ALTER TABLE signals
+            ADD COLUMN signal_status TEXT NOT NULL
+            DEFAULT 'CONFIRMED'
+            CHECK (
+                signal_status IN (
+                    'EARLY',
+                    'CONFIRMED',
+                    'INVALIDATED'
+                )
+            )
+        """)
+
+
+def initialize_database(
+    db_path: Path = DATABASE_PATH
+) -> None:
+    """Initialize and migrate the database schema."""
 
     with get_connection(db_path) as connection:
+
+        connection.execute("BEGIN IMMEDIATE")
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS signals (
@@ -80,6 +118,16 @@ def initialize_database(db_path: Path = DATABASE_PATH) -> None:
 
                 sent_at TEXT,
 
+                signal_status TEXT NOT NULL
+                    DEFAULT 'CONFIRMED'
+                    CHECK (
+                        signal_status IN (
+                            'EARLY',
+                            'CONFIRMED',
+                            'INVALIDATED'
+                        )
+                    ),
+
                 UNIQUE (
                     symbol,
                     strategy,
@@ -88,3 +136,5 @@ def initialize_database(db_path: Path = DATABASE_PATH) -> None:
                 )
             )
         """)
+
+        migrate_signal_status(connection)

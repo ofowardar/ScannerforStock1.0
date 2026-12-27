@@ -226,3 +226,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# BIST Scanner - SQLite databases
+/data/*.db
+/data/*.db-*
+/data/*.db.bak
+
+# Local environment configurations
+.env.*
+!.env.example
+!.env.sample
