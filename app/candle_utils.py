@@ -3,15 +3,10 @@ import pandas as pd
 
 calendar = xcals.get_calendar("XIST")
 
-import exchange_calendars as xcals
-import pandas as pd
-
-calendar = xcals.get_calendar("XIST")
-
 CLOSE_BUFFER_MINUTES = 15
 
 
-def get_candle_close_time(
+def get_scheduled_close_time(
     candle_date: pd.Timestamp,
     timeframe: str
 ) -> pd.Timestamp:
@@ -52,9 +47,7 @@ def get_candle_close_time(
 
     close_time = calendar.session_close(last_session)
 
-    return close_time + pd.Timedelta(
-        minutes=CLOSE_BUFFER_MINUTES
-    )
+    return close_time
 
 
 def filter_closed_candles(
@@ -90,3 +83,65 @@ def filter_closed_candles(
             return data.iloc[:i + 1].copy()
 
     return data.iloc[:0].copy()
+
+def get_candle_close_time(
+    candle_date: pd.Timestamp,
+    timeframe: str
+) -> pd.Timestamp:
+    """Return the candle close time including the confirmation buffer."""
+
+    close_time = get_scheduled_close_time(
+        candle_date,
+        timeframe
+    )
+
+    return close_time + pd.Timedelta(
+        minutes=CLOSE_BUFFER_MINUTES
+    )
+
+def is_candle_closed(
+    candle_date: pd.Timestamp,
+    timeframe: str,
+    now: pd.Timestamp | None = None
+) -> bool:
+    """Return whether the scheduled candle close time has passed."""
+
+    if now is None:
+        now = pd.Timestamp.now(tz="UTC")
+    else:
+        now = pd.Timestamp(now)
+
+    if now.tzinfo is None:
+        raise ValueError(
+            "Current time must be timezone-aware."
+        )
+
+    now = now.tz_convert("UTC")
+
+    close_time = get_scheduled_close_time(
+        candle_date,
+        timeframe
+    )
+
+    return now >= close_time
+
+def get_open_candle(
+    data: pd.DataFrame,
+    timeframe: str,
+    now: pd.Timestamp | None = None
+) -> pd.DataFrame:
+    """Return the latest candle if it is still open."""
+
+    if data.empty:
+        return data.copy()
+
+    candle_date = data.index[-1]
+
+    if is_candle_closed(
+        candle_date,
+        timeframe,
+        now=now
+    ):
+        return data.iloc[:0].copy()
+
+    return data.iloc[-1:].copy()
