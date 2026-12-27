@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from app.database import initialize_database
-from app.models import Signal, MACDValues
+from app.models import Signal, MACDValues, SignalStatus
 
 from app.signal_repository import (
     get_signal_identity,
@@ -13,9 +13,10 @@ from app.signal_repository import (
     get_signal,
     is_signal_sent,
     mark_signal_sent,
-    mark_signal_failed
+    mark_signal_failed,
+    finalize_signal,
+    get_early_signals
 )
-
 
 @pytest.fixture
 def db_path(tmp_path):
@@ -304,3 +305,284 @@ def test_signal_persists_after_database_initialization(
     initialize_database(db_path)
 
     assert is_signal_sent(sample_signal, db_path) is True
+
+
+@pytest.mark.parametrize(
+    "final_status",
+    [
+        SignalStatus.CONFIRMED,
+        SignalStatus.INVALIDATED
+    ]
+)
+@pytest.mark.parametrize(
+    "notification_status",
+    [
+        "PENDING",
+        "SENT",
+        "FAILED"
+    ]
+)
+def test_finalize_early_signal(
+    db_path,
+    sample_signal,
+    final_status,
+    notification_status
+):
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY
+    )
+
+    assert save_signal(early_signal, db_path) is True
+
+    if notification_status == "SENT":
+        mark_signal_sent(early_signal, db_path)
+
+    elif notification_status == "FAILED":
+        mark_signal_failed(early_signal, db_path)
+
+    original_record = get_signal(
+        early_signal,
+        db_path
+    )
+
+    final_signal = replace(
+        early_signal,
+        price=14.20,
+        rsi_daily=75.0,
+        signal_status=final_status
+    )
+
+    assert finalize_signal(final_signal, db_path) is True
+
+    record = get_signal(final_signal, db_path)
+
+    assert record["signal_status"] == final_status.value
+    assert record["price"] == pytest.approx(14.20)
+    assert record["rsi_daily"] == pytest.approx(75.0)
+
+    assert record["status"] == "PENDING"
+    assert record["sent_at"] is None
+
+    assert record["id"] == original_record["id"]
+    assert record["created_at"] == original_record["created_at"]
+
+    assert is_signal_sent(final_signal, db_path) is False
+
+
+@pytest.mark.parametrize(
+    "first_status, second_status",
+    [
+        (
+            SignalStatus.CONFIRMED,
+            SignalStatus.INVALIDATED
+        ),
+        (
+            SignalStatus.INVALIDATED,
+            SignalStatus.CONFIRMED
+        )
+    ]
+)
+def test_finalized_signal_cannot_be_changed(
+    db_path,
+    sample_signal,
+    first_status,
+    second_status
+):
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY
+    )
+
+    save_signal(early_signal, db_path)
+
+    final_signal = replace(
+        early_signal,
+        signal_status=first_status
+    )
+
+    assert finalize_signal(final_signal, db_path) is True
+
+    mark_signal_sent(final_signal, db_path)
+
+    original_record = get_signal(
+        final_signal,
+        db_path
+    )
+
+    # Repeated finalization must be ignored
+    assert finalize_signal(final_signal, db_path) is False
+
+    conflicting_signal = replace(
+        final_signal,
+        signal_status=second_status
+    )
+
+    assert finalize_signal(
+        conflicting_signal,
+        db_path
+    ) is False
+
+    record = get_signal(final_signal, db_path)
+
+    assert record["signal_status"] == first_status.value
+    assert record["status"] == "SENT"
+    assert record["sent_at"] == original_record["sent_at"]
+
+
+def test_finalize_signal_with_early_status(
+    db_path,
+    sample_signal
+):
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY
+    )
+
+    save_signal(early_signal, db_path)
+
+    with pytest.raises(ValueError):
+        finalize_signal(early_signal, db_path)
+
+
+def test_finalize_nonexistent_signal(
+    db_path,
+    sample_signal
+):
+    assert finalize_signal(sample_signal, db_path) is False
+
+
+
+def test_get_early_signals(
+    db_path,
+    sample_signal
+):
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY
+    )
+
+    second_early_signal = replace(
+        early_signal,
+        symbol="THYAO.IS"
+    )
+
+    confirmed_signal = replace(
+        sample_signal,
+        symbol="ASELS.IS",
+        signal_status=SignalStatus.CONFIRMED
+    )
+
+    save_signal(early_signal, db_path)
+    save_signal(second_early_signal, db_path)
+    save_signal(confirmed_signal, db_path)
+
+    records = get_early_signals(db_path=db_path)
+
+    assert len(records) == 2
+
+    assert {
+        record["symbol"] for record in records
+    } == {
+        "ISCTR.IS",
+        "THYAO.IS"
+    }
+
+    filtered_records = get_early_signals(
+        symbol="THYAO.IS",
+        db_path=db_path
+    )
+
+    assert len(filtered_records) == 1
+    assert filtered_records[0]["symbol"] == "THYAO.IS"
+
+    final_signal = replace(
+        early_signal,
+        signal_status=SignalStatus.CONFIRMED
+    )
+
+    finalize_signal(final_signal, db_path)
+
+    remaining_records = get_early_signals(
+        db_path=db_path
+    )
+
+    assert len(remaining_records) == 1
+    assert remaining_records[0]["symbol"] == "THYAO.IS"
+
+@pytest.mark.parametrize(
+    "final_status",
+    [
+        SignalStatus.CONFIRMED,
+        SignalStatus.INVALIDATED
+    ]
+)
+def test_outdated_notification_cannot_update_final_signal(
+    db_path,
+    sample_signal,
+    final_status
+):
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY
+    )
+
+    save_signal(early_signal, db_path)
+
+    final_signal = replace(
+        early_signal,
+        signal_status=final_status
+    )
+
+    finalize_signal(final_signal, db_path)
+
+    assert mark_signal_sent(
+        early_signal,
+        db_path
+    ) is False
+
+    assert mark_signal_failed(
+        early_signal,
+        db_path
+    ) is False
+
+    record = get_signal(final_signal, db_path)
+
+    assert record["signal_status"] == final_status.value
+    assert record["status"] == "PENDING"
+    assert record["sent_at"] is None
+@pytest.mark.parametrize(
+    "final_status",
+    [
+        SignalStatus.CONFIRMED,
+        SignalStatus.INVALIDATED
+    ]
+)
+def test_is_signal_sent_checks_signal_status(
+    db_path,
+    sample_signal,
+    final_status
+):
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY
+    )
+
+    save_signal(early_signal, db_path)
+
+    mark_signal_sent(early_signal, db_path)
+
+    assert is_signal_sent(early_signal, db_path) is True
+
+    final_signal = replace(
+        early_signal,
+        signal_status=final_status
+    )
+
+    finalize_signal(final_signal, db_path)
+
+    mark_signal_sent(final_signal, db_path)
+
+    assert is_signal_sent(final_signal, db_path) is True
+
+    assert is_signal_sent(early_signal, db_path) is False

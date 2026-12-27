@@ -1,6 +1,12 @@
-
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
+
+
+class SignalStatus(str, Enum):
+    EARLY = "EARLY"
+    CONFIRMED = "CONFIRMED"
+    INVALIDATED = "INVALIDATED"
 
 
 @dataclass(frozen=True)
@@ -25,3 +31,5 @@ class Signal:
     macd_daily: MACDValues | None = None
     macd_weekly: MACDValues | None = None
     macd_monthly: MACDValues | None = None
+
+    signal_status: SignalStatus = SignalStatus.CONFIRMED
