@@ -28,6 +28,10 @@ from app.signal_repository import (
 def db_path(tmp_path, monkeypatch):
 
     monkeypatch.setenv("BIST_INDEX", "XU030")
+    monkeypatch.setenv(
+    "TELEGRAM_ANIMATIONS_ENABLED",
+    "false"
+)
 
     path = tmp_path / "scanner.db"
 
@@ -922,3 +926,406 @@ def test_main_uses_configured_index(
     scanner.assert_called_once_with(expected_index)
 
     notifier.assert_not_called()
+
+def test_animated_notification_deduplication(
+    db_path,
+    sample_signal,
+    tmp_path,
+    monkeypatch
+):
+
+    monkeypatch.setenv(
+        "TELEGRAM_ANIMATIONS_ENABLED",
+        "true"
+    )
+
+    animation_path = (
+        tmp_path / "test.gif"
+    )
+
+    animation_path.write_bytes(b"GIF89a")
+
+    scanner = Mock(
+        return_value=[sample_signal]
+    )
+
+    animation_notifier = Mock(
+        return_value=(
+            app_main.AnimationDelivery.SENT
+        )
+    )
+
+    text_notifier = Mock(
+        return_value=True
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "scan_index",
+        scanner
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "get_animation_path",
+        Mock(return_value=animation_path)
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_animation",
+        animation_notifier
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_message",
+        text_notifier
+    )
+
+    app_main.main()
+
+    app_main.main()
+
+    animation_notifier.assert_called_once()
+
+    text_notifier.assert_not_called()
+
+    record = get_signal(
+        sample_signal,
+        db_path
+    )
+
+    assert record["status"] == "SENT"
+
+
+def test_missing_animation_uses_text(
+    db_path,
+    sample_signal,
+    monkeypatch
+):
+
+    monkeypatch.setenv(
+        "TELEGRAM_ANIMATIONS_ENABLED",
+        "true"
+    )
+
+    animation_notifier = Mock()
+
+    text_notifier = Mock(return_value=True)
+
+    monkeypatch.setattr(
+        app_main,
+        "scan_index",
+        Mock(return_value=[sample_signal])
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "get_animation_path",
+        Mock(return_value=None)
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_animation",
+        animation_notifier
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_message",
+        text_notifier
+    )
+
+    app_main.main()
+
+    animation_notifier.assert_not_called()
+
+    text_notifier.assert_called_once()
+
+    assert get_signal(
+        sample_signal,
+        db_path
+    )["status"] == "SENT"
+
+
+@pytest.mark.parametrize(
+    "animation_result, expected_status, expected_text_calls",
+    [
+        (
+            app_main.AnimationDelivery.FALLBACK,
+            "SENT",
+            1
+        ),
+        (
+            app_main.AnimationDelivery.FAILED,
+            "FAILED",
+            0
+        )
+    ]
+)
+def test_animation_delivery_policy(
+    db_path,
+    sample_signal,
+    tmp_path,
+    monkeypatch,
+    animation_result,
+    expected_status,
+    expected_text_calls
+):
+
+    monkeypatch.setenv(
+        "TELEGRAM_ANIMATIONS_ENABLED",
+        "true"
+    )
+
+    animation_path = tmp_path / "test.gif"
+
+    animation_path.write_bytes(b"GIF89a")
+
+    animation_notifier = Mock(
+        return_value=animation_result
+    )
+
+    text_notifier = Mock(
+        return_value=True
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "scan_index",
+        Mock(return_value=[sample_signal])
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "get_animation_path",
+        Mock(return_value=animation_path)
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_animation",
+        animation_notifier
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_message",
+        text_notifier
+    )
+
+    app_main.main()
+
+    animation_notifier.assert_called_once()
+
+    assert text_notifier.call_count == (
+        expected_text_calls
+    )
+
+    record = get_signal(
+        sample_signal,
+        db_path
+    )
+
+    assert record["status"] == expected_status
+
+
+@pytest.mark.parametrize(
+    "final_status",
+    [
+        SignalStatus.CONFIRMED,
+        SignalStatus.INVALIDATED
+    ]
+)
+def test_animated_signal_lifecycle(
+    db_path,
+    sample_signal,
+    tmp_path,
+    monkeypatch,
+    final_status
+):
+
+    monkeypatch.setenv(
+        "TELEGRAM_ANIMATIONS_ENABLED",
+        "true"
+    )
+
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY
+    )
+
+    final_signal = replace(
+        early_signal,
+        price=14.20,
+        signal_status=final_status
+    )
+
+    early_path = (
+        tmp_path / "early.gif"
+    )
+
+    final_path = (
+        tmp_path
+        / f"{final_status.value.lower()}.gif"
+    )
+
+    early_path.write_bytes(b"GIF89a")
+
+    final_path.write_bytes(b"GIF89a")
+
+    scanner = Mock(
+        side_effect=[
+            [early_signal],
+            [early_signal],
+            [final_signal],
+            [final_signal]
+        ]
+    )
+
+    def mock_get_animation(signal):
+
+        if signal.signal_status == SignalStatus.EARLY:
+
+            return early_path
+
+        return final_path
+
+    animation_notifier = Mock(
+        return_value=(
+            app_main.AnimationDelivery.SENT
+        )
+    )
+
+    text_notifier = Mock(
+        return_value=True
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "scan_index",
+        scanner
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "get_animation_path",
+        mock_get_animation
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_animation",
+        animation_notifier
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_message",
+        text_notifier
+    )
+
+    # First early notification.
+    app_main.main()
+
+    first_record = get_signal(
+        early_signal,
+        db_path
+    )
+
+    assert first_record["status"] == "SENT"
+
+    # Duplicate early notification.
+    app_main.main()
+
+    assert animation_notifier.call_count == 1
+
+    # Final confirmation or invalidation.
+    app_main.main()
+
+    final_record = get_signal(
+        final_signal,
+        db_path
+    )
+
+    assert final_record["signal_status"] == (
+        final_status.value
+    )
+
+    assert final_record["status"] == "SENT"
+
+    assert final_record["id"] == first_record["id"]
+
+    # Duplicate final notification.
+    app_main.main()
+
+    assert animation_notifier.call_count == 2
+
+    text_notifier.assert_not_called()
+
+    sent_paths = [
+        call.kwargs["animation_path"]
+        for call in animation_notifier.call_args_list
+    ]
+
+    assert sent_paths == [
+        early_path,
+        final_path
+    ]
+
+
+def test_animation_disabled(
+    db_path,
+    sample_signal,
+    monkeypatch
+):
+
+    monkeypatch.setenv(
+        "TELEGRAM_ANIMATIONS_ENABLED",
+        "false"
+    )
+
+    resolver = Mock()
+
+    animation_notifier = Mock()
+
+    text_notifier = Mock(return_value=True)
+
+    monkeypatch.setattr(
+        app_main,
+        "scan_index",
+        Mock(return_value=[sample_signal])
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "get_animation_path",
+        resolver
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_animation",
+        animation_notifier
+    )
+
+    monkeypatch.setattr(
+        app_main,
+        "send_telegram_message",
+        text_notifier
+    )
+
+    app_main.main()
+
+    resolver.assert_not_called()
+
+    animation_notifier.assert_not_called()
+
+    text_notifier.assert_called_once()
+
+    assert get_signal(
+        sample_signal,
+        db_path
+    )["status"] == "SENT"

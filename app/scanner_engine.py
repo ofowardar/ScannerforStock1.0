@@ -1,8 +1,15 @@
 import pandas as pd
 
 from app.symbol_provider import get_index_symbols
-from app.indicator_engine import calculate_rsi, calculate_macd
-from app.market_data_provider import fetch_yfinance_data
+
+from app.indicator_engine import (
+    calculate_rsi,
+    calculate_macd
+)
+
+from app.market_data_provider import (
+    fetch_yfinance_data
+)
 
 from app.candle_utils import (
     filter_closed_candles,
@@ -14,12 +21,14 @@ from app.strategy_engine import (
     check_latest_crossover,
     find_recent_confirmed_signal,
     recheck_early_signal,
-    resolve_strategy_series,
     get_valid_close_series,
-    check_signal_validity
+    evaluate_strategy_conditions,
+    check_evaluation_validity
 )
 
 from app.strategy_config import STRATEGY_CONFIGS
+
+from app.timeframe_config import TIMEFRAME_CONFIGS
 
 from app.models import (
     Signal,
@@ -288,10 +297,9 @@ def evaluate_strategy(
         return None, None
 
     confirmed_signal = None
+
     early_signal = None
 
-    # Include the candle before the lookback window,
-    # plus the current open candle when available.
     required_periods = (
         config.closed_lookback + 1
         + int(not intrabar_data.empty)
@@ -407,17 +415,14 @@ def update_final_signal_context(
 
                 return signal
 
-            series_a, series_b = (
-                resolve_strategy_series(
-                    signal.strategy,
-                    close
-                )
+            evaluation = evaluate_strategy_conditions(
+                strategy=signal.strategy,
+                data=latest_data
             )
 
-            is_valid = check_signal_validity(
-                series_a=series_a,
-                series_b=series_b,
-                crossover_position=position,
+            is_valid = check_evaluation_validity(
+                evaluation=evaluation,
+                signal_position=position,
                 require_continuous_validity=(
                     config.require_continuous_validity
                 )
@@ -446,6 +451,7 @@ def scan_symbol(
     now: pd.Timestamp | None = None,
     pending_signals: list[Signal] | None = None
 ) -> list[Signal]:
+    """Scan configured strategies using shared market data."""
 
     if now is None:
 
@@ -464,81 +470,148 @@ def scan_symbol(
     now = now.tz_convert("UTC")
 
     pending_signals = [
-        signal for signal in (pending_signals or [])
+        signal
+        for signal in (pending_signals or [])
         if signal.symbol == symbol
         and signal.signal_status == SignalStatus.EARLY
     ]
 
     final_signals: list[Signal] = []
+
     early_signals: list[Signal] = []
 
-    # Fetch daily data once.
-    (
-        daily_closed,
-        daily_intrabar,
-        daily_snapshot
-    ) = fetch_candle_snapshot(
-        symbol=symbol,
-        period="1y",
-        interval="1d",
-        timeframe="1D",
-        now=now
+    closed_data_map: dict[
+        str, pd.DataFrame
+    ] = {}
+
+    intrabar_data_map: dict[
+        str, pd.DataFrame
+    ] = {}
+
+    latest_data_map: dict[
+        str, pd.DataFrame
+    ] = {}
+
+    attempted_timeframes: set[str] = set()
+
+    daily_snapshot = pd.DataFrame()
+
+    # Capture enabled strategy configurations.
+    active_strategies = {
+        strategy: config
+        for strategy, config in STRATEGY_CONFIGS.items()
+        if config.enabled
+    }
+
+    def load_timeframe(
+        timeframe: str
+    ) -> None:
+        """Fetch and cache a timeframe at most once."""
+
+        nonlocal daily_snapshot
+
+        if timeframe in attempted_timeframes:
+
+            return
+
+        attempted_timeframes.add(timeframe)
+
+        timeframe_config = TIMEFRAME_CONFIGS.get(
+            timeframe
+        )
+
+        if timeframe_config is None:
+
+            print(
+                f"[TIMEFRAME ERROR] "
+                f"{symbol} | Unsupported timeframe: "
+                f"{timeframe}"
+            )
+
+            return
+
+        # Daily data must be loaded before timeframe
+        # reconstruction requests.
+        if (
+            timeframe_config.requires_daily_snapshot
+            and timeframe != "1D"
+        ):
+
+            load_timeframe("1D")
+
+        if timeframe == "1D":
+
+            (
+                closed_data,
+                intrabar_data,
+                daily_snapshot
+            ) = fetch_candle_snapshot(
+                symbol=symbol,
+                period=timeframe_config.period,
+                interval=timeframe_config.interval,
+                timeframe=timeframe,
+                now=now
+            )
+
+        else:
+
+            closed_data, intrabar_data = (
+                fetch_candle_data(
+                    symbol=symbol,
+                    period=timeframe_config.period,
+                    interval=timeframe_config.interval,
+                    timeframe=timeframe,
+                    now=now,
+                    daily_data=(
+                        daily_snapshot
+                        if timeframe_config.requires_daily_snapshot
+                        else None
+                    )
+                )
+            )
+
+        closed_data_map[timeframe] = closed_data
+
+        intrabar_data_map[timeframe] = intrabar_data
+
+        latest_data_map[timeframe] = (
+            intrabar_data
+            if not intrabar_data.empty
+            else closed_data
+        )
+
+    # Daily and weekly data are also needed
+    # for multi-timeframe enrichment.
+    required_timeframes = list(
+        dict.fromkeys(
+            ["1D", "1W"]
+            + [
+                config.timeframe
+                for config in active_strategies.values()
+            ]
+            + [
+                signal.timeframe
+                for signal in pending_signals
+            ]
+        )
     )
 
-    # Reuse daily snapshot for weekly reconstruction.
-    weekly_closed, weekly_intrabar = fetch_candle_data(
-        symbol=symbol,
-        period="2y",
-        interval="1wk",
-        timeframe="1W",
-        now=now,
-        daily_data=daily_snapshot
-    )
+    # Load required data once per timeframe.
+    for timeframe in required_timeframes:
 
-    if (
-        daily_closed.empty
-        and daily_intrabar.empty
-        and weekly_closed.empty
-        and weekly_intrabar.empty
+        load_timeframe(timeframe)
+
+    if not any(
+        not data.empty
+        for data in latest_data_map.values()
     ):
 
         raise ValueError(
             f"No daily or weekly data available for {symbol}"
         )
 
-    closed_data_map = {
-        "1D": daily_closed,
-        "1W": weekly_closed
-    }
-
-    intrabar_data_map = {
-        "1D": daily_intrabar,
-        "1W": weekly_intrabar
-    }
-
-    daily_latest = (
-        daily_intrabar
-        if not daily_intrabar.empty
-        else daily_closed
-    )
-
-    weekly_latest = (
-        weekly_intrabar
-        if not weekly_intrabar.empty
-        else weekly_closed
-    )
-
-    latest_data_map = {
-        "1D": daily_latest,
-        "1W": weekly_latest
-    }
-
-    # Evaluate all configured strategies.
-    for strategy, config in STRATEGY_CONFIGS.items():
-
-        if not config.enabled:
-
-            continue
+    # Evaluate enabled strategies dynamically.
+    for strategy, config in active_strategies.items():
 
         closed_data = closed_data_map.get(
             config.timeframe
@@ -587,9 +660,10 @@ def scan_symbol(
     }
 
     # Existing early signals must be finalized
-    # through their dedicated lifecycle process.
+    # through their dedicated lifecycle.
     final_signals = [
-        signal for signal in final_signals
+        signal
+        for signal in final_signals
         if (
             signal.strategy,
             signal.timeframe,
@@ -597,22 +671,37 @@ def scan_symbol(
         ) not in pending_keys
     ]
 
-    # Pending rechecks are independent of lookback
-    # and strategy enabled/disabled settings.
+    # Pending signals are independent of the
+    # enabled/disabled strategy settings.
     for pending_signal in pending_signals:
 
         closed_data = closed_data_map.get(
             pending_signal.timeframe
         )
 
-        if closed_data is None or closed_data.empty:
+        if (
+            closed_data is None
+            or closed_data.empty
+        ):
 
             continue
 
-        result = recheck_early_signal(
-            pending_signal,
-            closed_data
-        )
+        try:
+
+            result = recheck_early_signal(
+                pending_signal,
+                closed_data
+            )
+
+        except Exception as exc:
+
+            print(
+                f"[RECHECK ERROR] "
+                f"{symbol} | "
+                f"{pending_signal.strategy}: {exc}"
+            )
+
+            continue
 
         if result is not None:
 
@@ -634,38 +723,36 @@ def scan_symbol(
 
         return []
 
-    # Fetch monthly data only when required.
-    monthly_closed, monthly_intrabar = (
-        fetch_candle_data(
-            symbol=symbol,
-            period="5y",
-            interval="1mo",
-            timeframe="1M",
-            now=now,
-            daily_data=daily_snapshot
-        )
-    )
+    # Monthly data is fetched only when required,
+    # unless already loaded by a strategy.
+    load_timeframe("1M")
 
-    monthly_latest = (
-        monthly_intrabar
-        if not monthly_intrabar.empty
-        else monthly_closed
-    )
-
-    # Confirmed signals retain closed-candle indicators.
+    # Confirmed signals use closed-candle indicators.
     final_signals = enrich_signals(
         final_signals,
-        daily_closed,
-        weekly_closed,
-        monthly_closed
+        closed_data_map.get(
+            "1D", pd.DataFrame()
+        ),
+        closed_data_map.get(
+            "1W", pd.DataFrame()
+        ),
+        closed_data_map.get(
+            "1M", pd.DataFrame()
+        )
     )
 
     # Early signals use the latest evaluable indicators.
     early_signals = enrich_signals(
         early_signals,
-        daily_latest,
-        weekly_latest,
-        monthly_latest
+        latest_data_map.get(
+            "1D", pd.DataFrame()
+        ),
+        latest_data_map.get(
+            "1W", pd.DataFrame()
+        ),
+        latest_data_map.get(
+            "1M", pd.DataFrame()
+        )
     )
 
     return final_signals + early_signals
@@ -678,7 +765,9 @@ def scan_index(
 
     symbols = get_index_symbols(index)
 
-    pending_by_symbol: dict[str, list[Signal]] = {}
+    pending_by_symbol: dict[
+        str, list[Signal]
+    ] = {}
 
     for signal in pending_signals or []:
 
@@ -693,22 +782,29 @@ def scan_index(
 
     symbols = list(
         dict.fromkeys(
-            list(symbols) + list(pending_by_symbol)
+            list(symbols)
+            + list(pending_by_symbol)
         )
     )
 
     all_signals: list[Signal] = []
+
     failed_symbols: dict[str, str] = {}
 
     total_symbols = len(symbols)
 
     print(f"Scanning index: {index}")
+
     print(f"Total symbols: {total_symbols}")
 
-    for i, symbol in enumerate(symbols, start=1):
+    for i, symbol in enumerate(
+        symbols,
+        start=1
+    ):
 
         print(
-            f"[{i}/{total_symbols}] Scanning {symbol}..."
+            f"[{i}/{total_symbols}] "
+            f"Scanning {symbol}..."
         )
 
         try:
@@ -735,12 +831,17 @@ def scan_index(
 
             failed_symbols[symbol] = str(exc)
 
-            print(f"[ERROR] {symbol}: {exc}")
+            print(
+                f"[ERROR] {symbol}: {exc}"
+            )
 
             continue
 
     print("\nScan Summary")
-    print(f"Total symbols: {total_symbols}")
+
+    print(
+        f"Total symbols: {total_symbols}"
+    )
 
     print(
         f"Successful scans: "
