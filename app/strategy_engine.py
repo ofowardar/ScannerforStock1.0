@@ -3,19 +3,25 @@ import pandas as pd
 from dataclasses import replace
 from math import isfinite
 
-from app.indicator_engine import (
-    calculate_wma,
-    calculate_ema
+from app.models import Signal, SignalStatus
+
+from app.strategy_config import (
+    STRATEGY_CONFIGS,
+    StrategyConfig
 )
 
-from app.models import Signal, SignalStatus
-from app.strategy_config import STRATEGY_CONFIGS
+from app.strategies.base import StrategyEvaluation
+
+from app.strategies.crossover import (
+    CrossoverStrategy
+)
+
+from app.strategies.defaults import (
+    create_default_registry
+)
 
 
-SUPPORTED_TIMEFRAMES = {
-    "EMA_5_21_CROSSOVER": "1D",
-    "WMA_20_CROSSOVER": "1W"
-}
+STRATEGY_REGISTRY = create_default_registry()
 
 
 def detect_crossover(
@@ -52,40 +58,55 @@ def resolve_strategy_series(
     strategy: str,
     close: pd.Series
 ) -> tuple[pd.Series, pd.Series]:
-    """Return the indicator series used by a strategy."""
+    """Compatibility helper for crossover strategies."""
 
-    if strategy == "WMA_20_CROSSOVER":
-
-        return (
-            close,
-            calculate_wma(close, 20)
-        )
-
-    if strategy == "EMA_5_21_CROSSOVER":
-
-        return (
-            calculate_ema(close, 5),
-            calculate_ema(close, 21)
-        )
-
-    raise ValueError(
-        f"Unsupported strategy: {strategy}"
+    implementation = STRATEGY_REGISTRY.get(
+        strategy
     )
 
+    if implementation is None:
 
-def get_strategy_config(strategy: str):
+        raise ValueError(
+            f"Unsupported strategy: {strategy}"
+        )
+
+    if not isinstance(
+        implementation,
+        CrossoverStrategy
+    ):
+
+        raise ValueError(
+            f"Strategy is not a crossover strategy: {strategy}"
+        )
+
+    return implementation.build_series(close)
+
+
+def get_strategy_config(
+    strategy: str
+) -> StrategyConfig | None:
     """Return a supported strategy configuration."""
 
     config = STRATEGY_CONFIGS.get(strategy)
 
     if config is None:
+
         return None
 
-    expected_timeframe = SUPPORTED_TIMEFRAMES.get(
+    implementation = STRATEGY_REGISTRY.get(
         strategy
     )
 
-    if config.timeframe != expected_timeframe:
+    if implementation is None:
+
+        raise ValueError(
+            f"Unsupported strategy: {strategy}"
+        )
+
+    if (
+        config.timeframe
+        not in implementation.supported_timeframes
+    ):
 
         raise ValueError(
             f"Unsupported timeframe for strategy: {strategy}"
@@ -105,7 +126,10 @@ def get_valid_close_series(
     if "Close" not in data.columns:
         return None
 
-    if not isinstance(data.index, pd.DatetimeIndex):
+    if not isinstance(
+        data.index,
+        pd.DatetimeIndex
+    ):
         return None
 
     if data.index.has_duplicates:
@@ -122,7 +146,10 @@ def get_valid_close_series(
     if close.isna().any():
         return None
 
-    if not all(isfinite(value) for value in close):
+    if not all(
+        isfinite(value)
+        for value in close
+    ):
         return None
 
     if (close <= 0).any():
@@ -137,7 +164,7 @@ def check_signal_validity(
     crossover_position: int,
     require_continuous_validity: bool = True
 ) -> bool:
-    """Check whether a crossover remains technically valid."""
+    """Compatibility helper for crossover validity."""
 
     if len(series_a) != len(series_b):
         return False
@@ -173,17 +200,86 @@ def check_signal_validity(
         return False
 
     if not all(
-        isfinite(value) for value in relevant_a
+        isfinite(value)
+        for value in relevant_a
     ):
         return False
 
     if not all(
-        isfinite(value) for value in relevant_b
+        isfinite(value)
+        for value in relevant_b
     ):
         return False
 
     return bool(
         (relevant_a > relevant_b).all()
+    )
+
+
+def evaluate_strategy_conditions(
+    strategy: str,
+    data: pd.DataFrame
+) -> StrategyEvaluation:
+    """Evaluate a registered strategy."""
+
+    implementation = STRATEGY_REGISTRY.get(
+        strategy
+    )
+
+    if implementation is None:
+
+        raise ValueError(
+            f"Unsupported strategy: {strategy}"
+        )
+
+    evaluation = implementation.evaluate(
+        data
+    )
+
+    if not evaluation.trigger.index.equals(
+        data.index
+    ):
+
+        raise ValueError(
+            "Strategy evaluation must match market data."
+        )
+
+    return evaluation
+
+
+def check_evaluation_validity(
+    evaluation: StrategyEvaluation,
+    signal_position: int,
+    require_continuous_validity: bool = True
+) -> bool:
+    """Check whether a strategy condition remains valid."""
+
+    condition = evaluation.condition
+
+    if signal_position < 0:
+        return False
+
+    if signal_position >= len(condition):
+        return False
+
+    if require_continuous_validity:
+
+        relevant = condition.iloc[
+            signal_position:
+        ]
+
+    else:
+
+        relevant = condition.iloc[-1:]
+
+    if relevant.empty:
+        return False
+
+    if relevant.isna().any():
+        return False
+
+    return bool(
+        relevant.all()
     )
 
 
@@ -193,7 +289,7 @@ def find_recent_confirmed_signal(
     closed_data: pd.DataFrame,
     latest_data: pd.DataFrame | None = None
 ) -> Signal | None:
-    """Find the most recent closed crossover that remains valid."""
+    """Find the most recent valid closed signal."""
 
     config = get_strategy_config(strategy)
 
@@ -220,26 +316,32 @@ def find_recent_confirmed_signal(
 
     closed_count = len(closed_close)
 
-    # Latest data may contain the closed candles
-    # and at most one additional open candle.
     if len(latest_close) < closed_count:
         return None
 
     if len(latest_close) > closed_count + 1:
         return None
 
-    # Ensure that both datasets represent the same
-    # historical candle snapshot.
     latest_closed_part = latest_close.iloc[
         :closed_count
     ]
 
-    if not latest_closed_part.equals(closed_close):
+    if not latest_closed_part.equals(
+        closed_close
+    ):
         return None
 
-    series_a, series_b = resolve_strategy_series(
-        strategy,
-        latest_close
+    # Both frames must represent the same
+    # historical market-data snapshot.
+    if not latest_data.iloc[
+        :closed_count
+    ].equals(closed_data):
+
+        return None
+
+    evaluation = evaluate_strategy_conditions(
+        strategy=strategy,
+        data=latest_data
     )
 
     last_closed_position = closed_count - 1
@@ -249,25 +351,25 @@ def find_recent_confirmed_signal(
         closed_count - config.closed_lookback
     )
 
-    # Search from the newest closed candle backwards.
     for position in range(
         last_closed_position,
         first_position - 1,
         -1
     ):
 
-        crossover = detect_crossover(
-            series_a.iloc[position - 1:position + 1],
-            series_b.iloc[position - 1:position + 1]
-        )
+        trigger = evaluation.trigger.iloc[
+            position
+        ]
 
-        if not crossover:
+        if pd.isna(trigger):
             continue
 
-        is_valid = check_signal_validity(
-            series_a=series_a,
-            series_b=series_b,
-            crossover_position=position,
+        if not bool(trigger):
+            continue
+
+        is_valid = check_evaluation_validity(
+            evaluation=evaluation,
+            signal_position=position,
             require_continuous_validity=(
                 config.require_continuous_validity
             )
@@ -307,7 +409,7 @@ def check_latest_crossover(
     data: pd.DataFrame,
     signal_status: SignalStatus
 ) -> Signal | None:
-    """Evaluate only the latest candle for a crossover."""
+    """Evaluate the latest candle for a strategy trigger."""
 
     config = get_strategy_config(strategy)
 
@@ -318,7 +420,6 @@ def check_latest_crossover(
         signal_status == SignalStatus.EARLY
         and not config.detect_intrabar
     ):
-
         return None
 
     close = get_valid_close_series(data)
@@ -326,12 +427,24 @@ def check_latest_crossover(
     if close is None:
         return None
 
-    series_a, series_b = resolve_strategy_series(
-        strategy,
-        close
+    evaluation = evaluate_strategy_conditions(
+        strategy=strategy,
+        data=data
     )
 
-    if not detect_crossover(series_a, series_b):
+    trigger = evaluation.trigger.iloc[-1]
+
+    if pd.isna(trigger):
+        return None
+
+    if not bool(trigger):
+        return None
+
+    if not check_evaluation_validity(
+        evaluation=evaluation,
+        signal_position=len(close) - 1
+    ):
+
         return None
 
     return Signal(
@@ -381,9 +494,22 @@ def recheck_early_signal(
     early_signal: Signal,
     closed_data: pd.DataFrame
 ) -> Signal | None:
-    """Re-evaluate an early signal using its original candle."""
+    """Re-evaluate an early signal on its original candle."""
 
     if early_signal.signal_status != SignalStatus.EARLY:
+        return None
+
+    implementation = STRATEGY_REGISTRY.get(
+        early_signal.strategy
+    )
+
+    if implementation is None:
+        return None
+
+    if (
+        early_signal.timeframe
+        not in implementation.supported_timeframes
+    ):
         return None
 
     if closed_data.empty:
@@ -407,79 +533,52 @@ def recheck_early_signal(
         early_signal.candle_date
     )
 
-    # Do not mix timezone-aware and naive timestamps.
     if (
         (data.index.tz is None)
         != (candle_date.tzinfo is None)
     ):
         return None
 
-    # The exact signal candle must be available.
     if candle_date not in data.index:
         return None
 
-    # Exclude candles after the original signal candle.
-    historical_data = data.loc[:candle_date].copy()
+    historical_data = data.loc[
+        :candle_date
+    ].copy()
 
-    close = pd.to_numeric(
-        historical_data["Close"],
-        errors="coerce"
+    close = get_valid_close_series(
+        historical_data
     )
 
-    if close.isna().any():
+    if close is None:
         return None
 
-    if not all(isfinite(value) for value in close):
+    if len(close) < implementation.minimum_recheck_history:
         return None
 
-    if (
-        early_signal.strategy == "WMA_20_CROSSOVER"
-        and early_signal.timeframe == "1W"
-    ):
+    evaluation = evaluate_strategy_conditions(
+        strategy=early_signal.strategy,
+        data=historical_data
+    )
 
-        if len(close) < 21:
+    trigger = evaluation.trigger.iloc[-1]
+
+    # Unknown evaluation is not an invalidated signal.
+    if pd.isna(trigger):
+        return None
+
+    if bool(trigger):
+
+        condition = evaluation.condition.iloc[-1]
+
+        if pd.isna(condition):
             return None
 
-        series_a = close
-        series_b = calculate_wma(close, 20)
-
-    elif (
-        early_signal.strategy == "EMA_5_21_CROSSOVER"
-        and early_signal.timeframe == "1D"
-    ):
-
-        if len(close) < 22:
-            return None
-
-        series_a = calculate_ema(close, 5)
-        series_b = calculate_ema(close, 21)
+        crossover = bool(condition)
 
     else:
 
-        return None
-
-    if series_a.iloc[-2:].isna().any():
-        return None
-
-    if series_b.iloc[-2:].isna().any():
-        return None
-
-    if not all(
-        isfinite(value)
-        for value in series_a.iloc[-2:]
-    ):
-        return None
-
-    if not all(
-        isfinite(value)
-        for value in series_b.iloc[-2:]
-    ):
-        return None
-
-    crossover = detect_crossover(
-        series_a,
-        series_b
-    )
+        crossover = False
 
     final_status = (
         SignalStatus.CONFIRMED
