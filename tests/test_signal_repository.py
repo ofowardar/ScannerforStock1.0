@@ -586,3 +586,311 @@ def test_is_signal_sent_checks_signal_status(
     assert is_signal_sent(final_signal, db_path) is True
 
     assert is_signal_sent(early_signal, db_path) is False
+
+
+# =====================================================
+# SIGNAL LOOKBACK REPOSITORY TESTS
+# =====================================================
+
+
+from app.signal_repository import (
+    record_to_signal,
+    get_pending_notifications
+)
+
+
+@pytest.mark.parametrize(
+    "validity",
+    [True, False, None]
+)
+def test_save_signal_lookback_metadata(
+    db_path,
+    sample_signal,
+    validity
+):
+
+    signal = replace(
+        sample_signal,
+        signal_age=2,
+        current_price=14.20,
+        is_valid=validity
+    )
+
+    assert save_signal(signal, db_path) is True
+
+    record = get_signal(signal, db_path)
+
+    assert record["signal_age"] == 2
+
+    assert record["current_price"] == pytest.approx(
+        14.20
+    )
+
+    expected_validity = (
+        int(validity)
+        if validity is not None
+        else None
+    )
+
+    assert record["is_valid"] == expected_validity
+
+    restored_signal = record_to_signal(record)
+
+    assert restored_signal.signal_age == 2
+
+    assert restored_signal.current_price == pytest.approx(
+        14.20
+    )
+
+    assert restored_signal.is_valid is validity
+
+    assert restored_signal.price_change_pct == pytest.approx(
+        (14.20 - sample_signal.price)
+        / sample_signal.price
+        * 100
+    )
+
+
+def test_duplicate_preserves_lookback_metadata(
+    db_path,
+    sample_signal
+):
+
+    original_signal = replace(
+        sample_signal,
+        signal_age=1,
+        current_price=14.00,
+        is_valid=True
+    )
+
+    assert save_signal(
+        original_signal,
+        db_path
+    ) is True
+
+    updated_signal = replace(
+        original_signal,
+        signal_age=2,
+        current_price=15.00,
+        is_valid=False
+    )
+
+    assert save_signal(
+        updated_signal,
+        db_path
+    ) is False
+
+    record = get_signal(
+        original_signal,
+        db_path
+    )
+
+    assert record["signal_age"] == 1
+
+    assert record["current_price"] == pytest.approx(
+        14.00
+    )
+
+    assert record["is_valid"] == 1
+
+
+@pytest.mark.parametrize(
+    "final_status, validity",
+    [
+        (SignalStatus.CONFIRMED, True),
+        (SignalStatus.CONFIRMED, False),
+        (SignalStatus.INVALIDATED, False)
+    ]
+)
+def test_finalize_updates_lookback_metadata(
+    db_path,
+    sample_signal,
+    final_status,
+    validity
+):
+
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY,
+        signal_age=0,
+        current_price=13.60,
+        is_valid=True
+    )
+
+    save_signal(
+        early_signal,
+        db_path
+    )
+
+    mark_signal_sent(
+        early_signal,
+        db_path
+    )
+
+    original_record = get_signal(
+        early_signal,
+        db_path
+    )
+
+    final_signal = replace(
+        early_signal,
+        signal_status=final_status,
+        price=14.00,
+        signal_age=1,
+        current_price=14.20,
+        is_valid=validity
+    )
+
+    assert finalize_signal(
+        final_signal,
+        db_path
+    ) is True
+
+    record = get_signal(
+        final_signal,
+        db_path
+    )
+
+    assert record["id"] == original_record["id"]
+
+    assert record["created_at"] == (
+        original_record["created_at"]
+    )
+
+    assert record["signal_status"] == final_status.value
+
+    assert record["status"] == "PENDING"
+
+    assert record["sent_at"] is None
+
+    assert record["price"] == pytest.approx(
+        14.00
+    )
+
+    assert record["signal_age"] == 1
+
+    assert record["current_price"] == pytest.approx(
+        14.20
+    )
+
+    assert record["is_valid"] == int(validity)
+
+    restored_signal = record_to_signal(record)
+
+    assert restored_signal.signal_status == final_status
+
+    assert restored_signal.is_valid is validity
+
+
+def test_finalize_clears_unknown_lookback_metadata(
+    db_path,
+    sample_signal
+):
+
+    early_signal = replace(
+        sample_signal,
+        signal_status=SignalStatus.EARLY,
+        signal_age=0,
+        current_price=13.60,
+        is_valid=True
+    )
+
+    save_signal(
+        early_signal,
+        db_path
+    )
+
+    final_signal = replace(
+        early_signal,
+        signal_status=SignalStatus.CONFIRMED,
+        price=14.00,
+        signal_age=None,
+        current_price=None,
+        is_valid=None
+    )
+
+    assert finalize_signal(
+        final_signal,
+        db_path
+    ) is True
+
+    record = get_signal(
+        final_signal,
+        db_path
+    )
+
+    assert record["signal_status"] == "CONFIRMED"
+
+    assert record["signal_age"] is None
+    assert record["current_price"] is None
+    assert record["is_valid"] is None
+
+
+def test_notification_retry_preserves_lookback_metadata(
+    db_path,
+    sample_signal
+):
+
+    signal = replace(
+        sample_signal,
+        signal_age=2,
+        current_price=14.50,
+        is_valid=True
+    )
+
+    save_signal(signal, db_path)
+
+    mark_signal_failed(
+        signal,
+        db_path
+    )
+
+    pending_records = get_pending_notifications(
+        db_path
+    )
+
+    assert len(pending_records) == 1
+
+    restored_signal = record_to_signal(
+        pending_records[0]
+    )
+
+    assert restored_signal.signal_age == 2
+
+    assert restored_signal.current_price == pytest.approx(
+        14.50
+    )
+
+    assert restored_signal.is_valid is True
+
+    assert mark_signal_sent(
+        restored_signal,
+        db_path
+    ) is True
+
+    assert get_pending_notifications(
+        db_path
+    ) == []
+
+
+def test_record_to_signal_unknown_lookback_metadata(
+    db_path,
+    sample_signal
+):
+
+    save_signal(
+        sample_signal,
+        db_path
+    )
+
+    record = get_signal(
+        sample_signal,
+        db_path
+    )
+
+    restored_signal = record_to_signal(record)
+
+    assert restored_signal.signal_age is None
+    assert restored_signal.current_price is None
+    assert restored_signal.is_valid is None
+    assert restored_signal.price_change_pct is None

@@ -6,16 +6,26 @@ from app.market_data_provider import fetch_yfinance_data
 
 from app.candle_utils import (
     filter_closed_candles,
-    get_open_candle
+    get_open_candle,
+    has_current_candle_sequence
 )
 
 from app.strategy_engine import (
-    check_daily_ema_crossover,
-    check_weekly_wma_crossover,
-    recheck_early_signal
+    check_latest_crossover,
+    find_recent_confirmed_signal,
+    recheck_early_signal,
+    resolve_strategy_series,
+    get_valid_close_series,
+    check_signal_validity
 )
 
-from app.models import Signal, MACDValues, SignalStatus
+from app.strategy_config import STRATEGY_CONFIGS
+
+from app.models import (
+    Signal,
+    MACDValues,
+    SignalStatus
+)
 
 
 def get_latest_rsi(
@@ -26,7 +36,10 @@ def get_latest_rsi(
     if data.empty:
         return None
 
-    rsi = calculate_rsi(data["Close"], period)
+    rsi = calculate_rsi(
+        data["Close"],
+        period
+    )
 
     latest_rsi = rsi.iloc[-1]
 
@@ -56,7 +69,9 @@ def get_latest_macd(
     if data.empty:
         return MACDValues()
 
-    macd_data = calculate_macd(data["Close"])
+    macd_data = calculate_macd(
+        data["Close"]
+    )
 
     latest = macd_data.iloc[-1]
 
@@ -139,7 +154,6 @@ def fetch_candle_snapshot(
     pd.DataFrame,
     pd.DataFrame
 ]:
-    """Return closed, intrabar and unfiltered market data."""
 
     try:
 
@@ -152,6 +166,7 @@ def fetch_candle_snapshot(
         )
 
         if data.empty:
+
             raise ValueError(
                 "No market data available."
             )
@@ -159,6 +174,7 @@ def fetch_candle_snapshot(
         data = data.sort_index()
 
         if data.index.has_duplicates:
+
             raise ValueError(
                 "Duplicate candle timestamps."
             )
@@ -210,7 +226,6 @@ def fetch_candle_data(
     now: pd.Timestamp,
     daily_data: pd.DataFrame | None = None
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Fetch closed and intrabar candle data."""
 
     closed_data, intrabar_data, _ = (
         fetch_candle_snapshot(
@@ -245,6 +260,187 @@ def fetch_closed_data(
     return closed_data
 
 
+def evaluate_strategy(
+    symbol: str,
+    strategy: str,
+    closed_data: pd.DataFrame,
+    intrabar_data: pd.DataFrame,
+    now: pd.Timestamp
+) -> tuple[Signal | None, Signal | None]:
+    """Evaluate historical and open-candle signals."""
+
+    config = STRATEGY_CONFIGS.get(strategy)
+
+    if config is None or not config.enabled:
+
+        return None, None
+
+    timeframe = config.timeframe
+
+    latest_data = (
+        intrabar_data
+        if not intrabar_data.empty
+        else closed_data
+    )
+
+    if latest_data.empty:
+
+        return None, None
+
+    confirmed_signal = None
+    early_signal = None
+
+    # Include the candle before the lookback window,
+    # plus the current open candle when available.
+    required_periods = (
+        config.closed_lookback + 1
+        + int(not intrabar_data.empty)
+    )
+
+    try:
+
+        if has_current_candle_sequence(
+            data=latest_data,
+            timeframe=timeframe,
+            now=now,
+            required_periods=required_periods
+        ):
+
+            confirmed_signal = (
+                find_recent_confirmed_signal(
+                    symbol=symbol,
+                    strategy=strategy,
+                    closed_data=closed_data,
+                    latest_data=latest_data
+                )
+            )
+
+        if (
+            config.detect_intrabar
+            and not intrabar_data.empty
+            and has_current_candle_sequence(
+                data=intrabar_data,
+                timeframe=timeframe,
+                now=now,
+                required_periods=2
+            )
+        ):
+
+            early_signal = check_latest_crossover(
+                symbol=symbol,
+                strategy=strategy,
+                data=intrabar_data,
+                signal_status=SignalStatus.EARLY
+            )
+
+    except Exception as exc:
+
+        print(
+            f"[STRATEGY ERROR] "
+            f"{symbol} | {strategy}: {exc}"
+        )
+
+    return confirmed_signal, early_signal
+
+
+def update_final_signal_context(
+    signal: Signal,
+    latest_data: pd.DataFrame,
+    now: pd.Timestamp
+) -> Signal:
+    """Attach current context to a finalized signal."""
+
+    close = get_valid_close_series(
+        latest_data
+    )
+
+    if close is None:
+
+        return signal
+
+    candle_date = pd.Timestamp(
+        signal.candle_date
+    )
+
+    if (
+        (close.index.tz is None)
+        != (candle_date.tzinfo is None)
+    ):
+
+        return signal
+
+    if candle_date not in close.index:
+
+        return signal
+
+    position = close.index.get_loc(
+        candle_date
+    )
+
+    signal_age = len(close) - 1 - position
+
+    try:
+
+        if not has_current_candle_sequence(
+            data=latest_data,
+            timeframe=signal.timeframe,
+            now=now,
+            required_periods=signal_age + 1
+        ):
+
+            return signal
+
+        if (
+            signal.signal_status
+            == SignalStatus.INVALIDATED
+        ):
+
+            is_valid = False
+
+        else:
+
+            config = STRATEGY_CONFIGS.get(
+                signal.strategy
+            )
+
+            if config is None:
+
+                return signal
+
+            series_a, series_b = (
+                resolve_strategy_series(
+                    signal.strategy,
+                    close
+                )
+            )
+
+            is_valid = check_signal_validity(
+                series_a=series_a,
+                series_b=series_b,
+                crossover_position=position,
+                require_continuous_validity=(
+                    config.require_continuous_validity
+                )
+            )
+
+        signal.signal_age = signal_age
+
+        signal.current_price = float(
+            close.iloc[-1]
+        )
+
+        signal.is_valid = is_valid
+
+    except Exception as exc:
+
+        print(
+            f"[CONTEXT ERROR] "
+            f"{signal.symbol}: {exc}"
+        )
+
+    return signal
+
+
 def scan_symbol(
     symbol: str,
     now: pd.Timestamp | None = None,
@@ -276,7 +472,7 @@ def scan_symbol(
     final_signals: list[Signal] = []
     early_signals: list[Signal] = []
 
-    # Fetch daily data only once.
+    # Fetch daily data once.
     (
         daily_closed,
         daily_intrabar,
@@ -310,57 +506,76 @@ def scan_symbol(
             f"No daily or weekly data available for {symbol}"
         )
 
-    # Confirmed daily signals
-    if not daily_closed.empty:
+    closed_data_map = {
+        "1D": daily_closed,
+        "1W": weekly_closed
+    }
 
-        signal = check_daily_ema_crossover(
-            symbol,
-            daily_closed,
-            signal_status=SignalStatus.CONFIRMED
+    intrabar_data_map = {
+        "1D": daily_intrabar,
+        "1W": weekly_intrabar
+    }
+
+    daily_latest = (
+        daily_intrabar
+        if not daily_intrabar.empty
+        else daily_closed
+    )
+
+    weekly_latest = (
+        weekly_intrabar
+        if not weekly_intrabar.empty
+        else weekly_closed
+    )
+
+    latest_data_map = {
+        "1D": daily_latest,
+        "1W": weekly_latest
+    }
+
+    # Evaluate all configured strategies.
+    for strategy, config in STRATEGY_CONFIGS.items():
+
+        if not config.enabled:
+
+            continue
+
+        closed_data = closed_data_map.get(
+            config.timeframe
         )
 
-        if signal is not None:
-
-            final_signals.append(signal)
-
-    # Confirmed weekly signals
-    if not weekly_closed.empty:
-
-        signal = check_weekly_wma_crossover(
-            symbol,
-            weekly_closed,
-            signal_status=SignalStatus.CONFIRMED
+        intrabar_data = intrabar_data_map.get(
+            config.timeframe
         )
 
-        if signal is not None:
+        if (
+            closed_data is None
+            or intrabar_data is None
+        ):
 
-            final_signals.append(signal)
+            continue
 
-    # Early daily signals
-    if not daily_intrabar.empty:
-
-        signal = check_daily_ema_crossover(
-            symbol,
-            daily_intrabar,
-            signal_status=SignalStatus.EARLY
+        confirmed_signal, early_signal = (
+            evaluate_strategy(
+                symbol=symbol,
+                strategy=strategy,
+                closed_data=closed_data,
+                intrabar_data=intrabar_data,
+                now=now
+            )
         )
 
-        if signal is not None:
+        if confirmed_signal is not None:
 
-            early_signals.append(signal)
+            final_signals.append(
+                confirmed_signal
+            )
 
-    # Early weekly signals
-    if not weekly_intrabar.empty:
+        if early_signal is not None:
 
-        signal = check_weekly_wma_crossover(
-            symbol,
-            weekly_intrabar,
-            signal_status=SignalStatus.EARLY
-        )
-
-        if signal is not None:
-
-            early_signals.append(signal)
+            early_signals.append(
+                early_signal
+            )
 
     pending_keys = {
         (
@@ -371,6 +586,8 @@ def scan_symbol(
         for signal in pending_signals
     }
 
+    # Existing early signals must be finalized
+    # through their dedicated lifecycle process.
     final_signals = [
         signal for signal in final_signals
         if (
@@ -380,12 +597,8 @@ def scan_symbol(
         ) not in pending_keys
     ]
 
-    closed_data_map = {
-        "1D": daily_closed,
-        "1W": weekly_closed
-    }
-
-    # Recheck existing early signals.
+    # Pending rechecks are independent of lookback
+    # and strategy enabled/disabled settings.
     for pending_signal in pending_signals:
 
         closed_data = closed_data_map.get(
@@ -403,39 +616,34 @@ def scan_symbol(
 
         if result is not None:
 
+            latest_data = latest_data_map.get(
+                pending_signal.timeframe
+            )
+
+            if latest_data is not None:
+
+                result = update_final_signal_context(
+                    signal=result,
+                    latest_data=latest_data,
+                    now=now
+                )
+
             final_signals.append(result)
 
     if not final_signals and not early_signals:
 
         return []
 
-    # Reuse the same daily snapshot for monthly data.
-    monthly_closed, monthly_intrabar = fetch_candle_data(
-        symbol=symbol,
-        period="5y",
-        interval="1mo",
-        timeframe="1M",
-        now=now,
-        daily_data=daily_snapshot
-    )
-
-    final_signals = enrich_signals(
-        final_signals,
-        daily_closed,
-        weekly_closed,
-        monthly_closed
-    )
-
-    daily_latest = (
-        daily_intrabar
-        if not daily_intrabar.empty
-        else daily_closed
-    )
-
-    weekly_latest = (
-        weekly_intrabar
-        if not weekly_intrabar.empty
-        else weekly_closed
+    # Fetch monthly data only when required.
+    monthly_closed, monthly_intrabar = (
+        fetch_candle_data(
+            symbol=symbol,
+            period="5y",
+            interval="1mo",
+            timeframe="1M",
+            now=now,
+            daily_data=daily_snapshot
+        )
     )
 
     monthly_latest = (
@@ -444,6 +652,15 @@ def scan_symbol(
         else monthly_closed
     )
 
+    # Confirmed signals retain closed-candle indicators.
+    final_signals = enrich_signals(
+        final_signals,
+        daily_closed,
+        weekly_closed,
+        monthly_closed
+    )
+
+    # Early signals use the latest evaluable indicators.
     early_signals = enrich_signals(
         early_signals,
         daily_latest,
@@ -530,8 +747,13 @@ def scan_index(
         f"{total_symbols - len(failed_symbols)}"
     )
 
-    print(f"Failed scans: {len(failed_symbols)}")
-    print(f"Total signals: {len(all_signals)}")
+    print(
+        f"Failed scans: {len(failed_symbols)}"
+    )
+
+    print(
+        f"Total signals: {len(all_signals)}"
+    )
 
     if failed_symbols:
 

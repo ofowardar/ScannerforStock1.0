@@ -310,3 +310,325 @@ def test_recheck_early_signal_invalid_data():
         early_signal,
         data
     ) is None
+
+from dataclasses import replace
+
+from app.strategy_config import STRATEGY_CONFIGS
+from app.strategy_engine import (
+    find_recent_confirmed_signal,
+    check_signal_validity
+)
+
+
+def create_lookback_data(prices, freq="B"):
+
+    return pd.DataFrame(
+        {"Close": prices},
+        index=pd.date_range(
+            start="2026-01-05",
+            periods=len(prices),
+            freq=freq
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "strategy, lookback, freq",
+    [
+        ("EMA_5_21_CROSSOVER", 3, "B"),
+        ("WMA_20_CROSSOVER", 2, "W-MON")
+    ]
+)
+@pytest.mark.parametrize(
+    "extra_candle",
+    [0, 1]
+)
+def test_recent_confirmed_lookback_boundary(
+    strategy,
+    lookback,
+    freq,
+    extra_candle
+):
+
+    prices = (
+        [100.0] * 30
+        + [120.0] * (lookback + extra_candle)
+    )
+
+    data = create_lookback_data(
+        prices,
+        freq=freq
+    )
+
+    signal = find_recent_confirmed_signal(
+        symbol="TEST.IS",
+        strategy=strategy,
+        closed_data=data
+    )
+
+    if extra_candle == 1:
+
+        assert signal is None
+
+    else:
+
+        assert signal is not None
+        assert signal.signal_age == lookback - 1
+        assert signal.price == 120.0
+        assert signal.current_price == 120.0
+        assert signal.is_valid is True
+
+        assert signal.candle_date == (
+            data.index[30].to_pydatetime()
+        )
+
+
+@pytest.mark.parametrize(
+    "strategy, freq",
+    [
+        ("EMA_5_21_CROSSOVER", "B"),
+        ("WMA_20_CROSSOVER", "W-MON")
+    ]
+)
+@pytest.mark.parametrize(
+    "current_price, expected_valid",
+    [
+        (125.0, True),
+        (80.0, False)
+    ]
+)
+def test_recent_signal_current_candle_validity(
+    strategy,
+    freq,
+    current_price,
+    expected_valid
+):
+
+    data = create_lookback_data(
+        [100.0] * 30
+        + [120.0, current_price],
+        freq=freq
+    )
+
+    closed_data = data.iloc[:-1]
+
+    signal = find_recent_confirmed_signal(
+        symbol="TEST.IS",
+        strategy=strategy,
+        closed_data=closed_data,
+        latest_data=data
+    )
+
+    if expected_valid:
+
+        assert signal is not None
+
+        assert signal.signal_age == 1
+        assert signal.price == 120.0
+        assert signal.current_price == current_price
+
+        assert signal.signal_status == (
+            SignalStatus.CONFIRMED
+        )
+
+        assert signal.is_valid is True
+
+        assert signal.price_change_pct == pytest.approx(
+            (125.0 - 120.0) / 120.0 * 100
+        )
+
+    else:
+
+        assert signal is None
+
+
+@pytest.mark.parametrize(
+    "strategy, freq",
+    [
+        ("EMA_5_21_CROSSOVER", "B"),
+        ("WMA_20_CROSSOVER", "W-MON")
+    ]
+)
+def test_open_crossover_cannot_be_confirmed(
+    strategy,
+    freq
+):
+
+    data = create_lookback_data(
+        [100.0] * 30 + [120.0],
+        freq=freq
+    )
+
+    signal = find_recent_confirmed_signal(
+        symbol="TEST.IS",
+        strategy=strategy,
+        closed_data=data.iloc[:-1],
+        latest_data=data
+    )
+
+    assert signal is None
+
+
+@pytest.mark.parametrize(
+    "strategy, freq",
+    [
+        ("EMA_5_21_CROSSOVER", "B"),
+        ("WMA_20_CROSSOVER", "W-MON")
+    ]
+)
+def test_recent_signal_rejects_broken_continuity(
+    strategy,
+    freq
+):
+
+    data = create_lookback_data(
+        [100.0] * 30
+        + [120.0, 80.0, 125.0],
+        freq=freq
+    )
+
+    signal = find_recent_confirmed_signal(
+        symbol="TEST.IS",
+        strategy=strategy,
+        closed_data=data.iloc[:-1],
+        latest_data=data
+    )
+
+    assert signal is None
+
+
+def test_recent_signal_rejects_inconsistent_snapshot():
+
+    data = create_lookback_data(
+        [100.0] * 30 + [120.0, 125.0]
+    )
+
+    closed_data = data.iloc[:-1].copy()
+
+    closed_data.iloc[
+        -1,
+        closed_data.columns.get_loc("Close")
+    ] = 115.0
+
+    signal = find_recent_confirmed_signal(
+        symbol="TEST.IS",
+        strategy="EMA_5_21_CROSSOVER",
+        closed_data=closed_data,
+        latest_data=data
+    )
+
+    assert signal is None
+
+
+def test_recent_signal_disabled_strategy(
+    monkeypatch
+):
+
+    strategy = "EMA_5_21_CROSSOVER"
+
+    config = replace(
+        STRATEGY_CONFIGS[strategy],
+        enabled=False
+    )
+
+    monkeypatch.setitem(
+        STRATEGY_CONFIGS,
+        strategy,
+        config
+    )
+
+    data = create_lookback_data(
+        [100.0] * 30 + [120.0]
+    )
+
+    signal = find_recent_confirmed_signal(
+        symbol="TEST.IS",
+        strategy=strategy,
+        closed_data=data
+    )
+
+    assert signal is None
+
+
+def test_recent_signal_continuity_disabled(
+    monkeypatch
+):
+
+    strategy = "EMA_5_21_CROSSOVER"
+
+    config = replace(
+        STRATEGY_CONFIGS[strategy],
+        require_continuous_validity=False
+    )
+
+    monkeypatch.setitem(
+        STRATEGY_CONFIGS,
+        strategy,
+        config
+    )
+
+    data = create_lookback_data(
+        [100.0] * 30
+        + [120.0, 80.0, 125.0]
+    )
+
+    signal = find_recent_confirmed_signal(
+        symbol="TEST.IS",
+        strategy=strategy,
+        closed_data=data.iloc[:-1],
+        latest_data=data
+    )
+
+    assert signal is not None
+    assert signal.signal_age == 2
+    assert signal.is_valid is True
+
+
+@pytest.mark.parametrize(
+    "strategy, strategy_function",
+    [
+        (
+            "EMA_5_21_CROSSOVER",
+            check_daily_ema_crossover
+        ),
+        (
+            "WMA_20_CROSSOVER",
+            check_weekly_wma_crossover
+        )
+    ]
+)
+def test_intrabar_detection_can_be_disabled(
+    monkeypatch,
+    strategy,
+    strategy_function
+):
+
+    config = replace(
+        STRATEGY_CONFIGS[strategy],
+        detect_intrabar=False
+    )
+
+    monkeypatch.setitem(
+        STRATEGY_CONFIGS,
+        strategy,
+        config
+    )
+
+    data = create_lookback_data(
+        [100.0] * 30 + [120.0]
+    )
+
+    early_signal = strategy_function(
+        "TEST.IS",
+        data,
+        signal_status=SignalStatus.EARLY
+    )
+
+    confirmed_signal = strategy_function(
+        "TEST.IS",
+        data,
+        signal_status=SignalStatus.CONFIRMED
+    )
+
+    assert early_signal is None
+    assert confirmed_signal is not None
