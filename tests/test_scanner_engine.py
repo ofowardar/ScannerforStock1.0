@@ -29,11 +29,12 @@ def create_market_data(
         )
     )
 
+
 def test_scan_symbol_success(monkeypatch):
 
     calls = []
 
-    def mock_fetch(symbol, period, interval):
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         calls.append(interval)
 
@@ -74,9 +75,10 @@ def test_scan_symbol_success(monkeypatch):
 
     assert calls == ["1d", "1wk", "1mo"]
 
+
 def test_scan_symbol_daily_failure(monkeypatch):
 
-    def mock_fetch(symbol, period, interval):
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         if interval == "1d":
             raise ValueError("Daily data unavailable")
@@ -110,9 +112,10 @@ def test_scan_symbol_daily_failure(monkeypatch):
     assert signal.rsi_weekly is not None
     assert signal.macd_weekly.histogram is not None
 
+
 def test_scan_symbol_monthly_failure(monkeypatch):
 
-    def mock_fetch(symbol, period, interval):
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         if interval == "1mo":
             raise ValueError("Monthly data unavailable")
@@ -144,9 +147,10 @@ def test_scan_symbol_monthly_failure(monkeypatch):
         assert signal.rsi_daily is not None
         assert signal.rsi_weekly is not None
 
+
 def test_scan_symbol_all_data_failed(monkeypatch):
 
-    def mock_fetch(symbol, period, interval):
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         raise ValueError("Market data unavailable")
 
@@ -160,13 +164,15 @@ def test_scan_symbol_all_data_failed(monkeypatch):
         ValueError,
         match="No daily or weekly data available"
     ):
+
         scanner_engine.scan_symbol("TEST.IS")
+
 
 def test_scan_symbol_no_signal(monkeypatch):
 
     calls = []
 
-    def mock_fetch(symbol, period, interval):
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         calls.append(interval)
 
@@ -195,9 +201,10 @@ def test_scan_symbol_no_signal(monkeypatch):
 
     assert calls == ["1d", "1wk"]
 
+
 def test_scan_symbol_weekly_failure(monkeypatch):
 
-    def mock_fetch(symbol, period, interval):
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         if interval == "1wk":
             raise ValueError("Weekly data unavailable")
@@ -231,6 +238,7 @@ def test_scan_symbol_weekly_failure(monkeypatch):
     assert signal.rsi_daily is not None
     assert signal.macd_daily.histogram is not None
 
+
 def test_scan_index_skips_failed_symbols(monkeypatch):
 
     symbols = [
@@ -242,6 +250,7 @@ def test_scan_index_skips_failed_symbols(monkeypatch):
     scanned_symbols = []
 
     def mock_get_index_symbols(index):
+
         return symbols
 
     def mock_scan_symbol(symbol):
@@ -305,9 +314,10 @@ def test_scan_symbol_intrabar_status(
     current_time,
     expected_status
 ):
+
     calls = []
 
-    def mock_fetch(symbol, period, interval):
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         calls.append(interval)
 
@@ -370,8 +380,10 @@ def test_scan_symbol_intrabar_status(
         for signal in signals:
 
             assert signal.signal_status == expected_status
+
             assert signal.rsi_daily is not None
             assert signal.rsi_weekly is not None
+
             assert signal.macd_daily.histogram is not None
             assert signal.macd_weekly.histogram is not None
 
@@ -381,7 +393,8 @@ def test_scan_symbol_intrabar_status(
 def test_scan_symbol_preserves_previous_closed_signal(
     monkeypatch
 ):
-    def mock_fetch(symbol, period, interval):
+
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         if interval == "1d":
 
@@ -399,7 +412,10 @@ def test_scan_symbol_preserves_previous_closed_signal(
                 "2026-12-28"
             ])
 
-            return pd.concat([data, open_candle])
+            return pd.concat([
+                data,
+                open_candle
+            ])
 
         frequencies = {
             "1wk": "W-MON",
@@ -421,7 +437,7 @@ def test_scan_symbol_preserves_previous_closed_signal(
             freq=frequencies[interval]
         )
 
-        # Prevent a crossover in the other timeframes
+        # Prevent crossovers in other timeframes.
         data["Close"] = 100.0
 
         return data
@@ -447,10 +463,13 @@ def test_scan_symbol_preserves_previous_closed_signal(
     signal = signals[0]
 
     assert signal.strategy == "EMA_5_21_CROSSOVER"
+
     assert signal.signal_status == SignalStatus.CONFIRMED
+
     assert signal.candle_date == pd.Timestamp(
         "2026-12-25"
     ).to_pydatetime()
+
 
 @pytest.mark.parametrize(
     "target_price, current_time, missing_target, expected_status",
@@ -488,9 +507,10 @@ def test_scan_symbol_rechecks_pending_signal(
     missing_target,
     expected_status
 ):
+
     calls = []
 
-    def mock_fetch(symbol, period, interval):
+    def mock_fetch(symbol, period, interval, **kwargs):
 
         calls.append(interval)
 
@@ -594,16 +614,21 @@ def test_scan_symbol_rechecks_pending_signal(
         result = matching_signals[0]
 
         assert result.signal_status == expected_status
-        assert result.price == pytest.approx(target_price)
 
-    # Each timeframe must be requested at most once
+        assert result.price == pytest.approx(
+            target_price
+        )
+
+    # Each timeframe must be requested at most once.
     assert calls.count("1d") == 1
     assert calls.count("1wk") == 1
     assert calls.count("1mo") <= 1
 
+
 def test_scan_index_includes_pending_symbols(
     monkeypatch
 ):
+
     scanned_symbols = []
 
     pending_signal = Signal(
@@ -616,6 +641,7 @@ def test_scan_index_includes_pending_symbols(
     )
 
     def mock_get_index_symbols(index):
+
         return ["TEST.IS"]
 
     def mock_scan_symbol(
@@ -626,8 +652,11 @@ def test_scan_index_includes_pending_symbols(
         scanned_symbols.append(symbol)
 
         if symbol == "OLD.IS":
+
             assert pending_signals == [pending_signal]
+
         else:
+
             assert pending_signals is None
 
         return []
@@ -653,3 +682,236 @@ def test_scan_index_includes_pending_symbols(
         "TEST.IS",
         "OLD.IS"
     ]
+
+
+# =====================================================
+# MARKET DATA SNAPSHOT OPTIMIZATION TESTS
+# =====================================================
+
+
+def test_scan_symbol_reuses_daily_snapshot(monkeypatch):
+
+    calls = []
+
+    original_daily = create_market_data(freq="B")
+
+    now = pd.Timestamp(
+        "2026-12-28 13:00",
+        tz="Europe/Istanbul"
+    )
+
+    def mock_fetch(
+        symbol,
+        period,
+        interval,
+        now=None,
+        daily_data=None
+    ):
+
+        calls.append({
+            "interval": interval,
+            "now": now,
+            "daily_data": daily_data
+        })
+
+        if interval == "1d":
+
+            return original_daily.copy()
+
+        frequencies = {
+            "1wk": "W-MON",
+            "1mo": "MS"
+        }
+
+        return create_market_data(
+            freq=frequencies[interval]
+        )
+
+    monkeypatch.setattr(
+        scanner_engine,
+        "fetch_yfinance_data",
+        mock_fetch
+    )
+
+    scanner_engine.scan_symbol(
+        "TEST.IS",
+        now=now
+    )
+
+    assert [
+        call["interval"]
+        for call in calls
+    ] == ["1d", "1wk", "1mo"]
+
+    assert calls[0]["daily_data"] is None
+
+    pd.testing.assert_frame_equal(
+        calls[1]["daily_data"],
+        original_daily
+    )
+
+    pd.testing.assert_frame_equal(
+        calls[2]["daily_data"],
+        original_daily
+    )
+
+    for call in calls:
+
+        assert call["now"] == now.tz_convert("UTC")
+
+
+def test_daily_snapshot_preserved_during_close_buffer(
+    monkeypatch
+):
+
+    daily_data = create_market_data(freq="B")
+
+    daily_data.index = pd.date_range(
+        end="2026-12-28",
+        periods=len(daily_data),
+        freq="B"
+    )
+
+    now = pd.Timestamp(
+        "2026-12-28 18:10",
+        tz="Europe/Istanbul"
+    )
+
+    def mock_fetch(**kwargs):
+
+        return daily_data.copy()
+
+    monkeypatch.setattr(
+        scanner_engine,
+        "fetch_yfinance_data",
+        mock_fetch
+    )
+
+    closed, intrabar, snapshot = (
+        scanner_engine.fetch_candle_snapshot(
+            symbol="TEST.IS",
+            period="1y",
+            interval="1d",
+            timeframe="1D",
+            now=now
+        )
+    )
+
+    assert intrabar.empty
+
+    assert len(closed) == len(daily_data) - 1
+
+    assert len(snapshot) == len(daily_data)
+
+    assert snapshot.index[-1] == pd.Timestamp(
+        "2026-12-28"
+    )
+
+    assert snapshot.iloc[-1]["Close"] == 120.0
+
+
+def test_scan_symbol_no_redundant_downloads(
+    monkeypatch
+):
+
+    from app import market_data_provider
+    from app.candle_utils import calendar
+
+    calls = []
+
+    sessions = calendar.sessions_in_range(
+        pd.Timestamp("2026-09-01"),
+        pd.Timestamp("2026-12-28")
+    )
+
+    daily_dates = pd.DatetimeIndex([
+        pd.Timestamp(session.date())
+        for session in sessions
+    ])
+
+    daily = create_market_data(
+        periods=len(daily_dates)
+    )
+
+    daily.index = daily_dates
+
+    weekly = create_market_data(
+        freq="W-MON"
+    )
+
+    weekly.index = pd.date_range(
+        end="2026-12-28",
+        periods=len(weekly),
+        freq="W-MON"
+    )
+
+    weekly.loc[
+        weekly.index[-1],
+        "Close"
+    ] = float("nan")
+
+    monthly = create_market_data(
+        freq="MS"
+    )
+
+    monthly.index = pd.date_range(
+        end="2026-12-01",
+        periods=len(monthly),
+        freq="MS"
+    )
+
+    monthly.loc[
+        monthly.index[-1],
+        "Close"
+    ] = float("nan")
+
+    data_map = {
+        "1d": daily,
+        "1wk": weekly,
+        "1mo": monthly
+    }
+
+    def mock_download(symbol, period, interval):
+
+        calls.append(interval)
+
+        return data_map[interval].copy()
+
+    monkeypatch.setattr(
+        market_data_provider,
+        "download_market_data",
+        mock_download
+    )
+
+    now = pd.Timestamp(
+        "2026-12-28 13:00",
+        tz="Europe/Istanbul"
+    )
+
+    signals = scanner_engine.scan_symbol(
+        "TEST.IS",
+        now=now
+    )
+
+    # Only one API request per timeframe.
+    assert calls == ["1d", "1wk", "1mo"]
+
+    weekly_signals = [
+        signal for signal in signals
+        if signal.strategy == "WMA_20_CROSSOVER"
+    ]
+
+    assert len(weekly_signals) == 1
+
+    assert weekly_signals[0].signal_status == (
+        SignalStatus.EARLY
+    )
+
+    assert weekly_signals[0].price == 120.0
+
+    assert weekly_signals[0].macd_monthly is not None
+
+    assert (
+        weekly_signals[0].macd_monthly.histogram
+        is not None
+    )

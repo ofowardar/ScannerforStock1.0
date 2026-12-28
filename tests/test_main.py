@@ -1,14 +1,14 @@
-
 from datetime import datetime
 from dataclasses import replace
 from functools import partial
 from unittest.mock import Mock
+
 import pandas as pd
-from app import scanner_engine
 import pytest
 
 import main as app_main
 
+from app import scanner_engine
 from app.database import initialize_database
 from app.models import Signal, SignalStatus
 
@@ -26,7 +26,9 @@ from app.signal_repository import (
 
 @pytest.fixture
 def db_path(tmp_path, monkeypatch):
+
     monkeypatch.setenv("BIST_INDEX", "XU030")
+
     path = tmp_path / "scanner.db"
 
     initialize_database(path)
@@ -252,6 +254,7 @@ def test_multiple_signals_processed_independently(
 
     assert notifier.call_count == 2
 
+
 @pytest.mark.parametrize(
     "final_status",
     [
@@ -265,6 +268,7 @@ def test_early_signal_lifecycle(
     monkeypatch,
     final_status
 ):
+
     early_signal = replace(
         sample_signal,
         signal_status=SignalStatus.EARLY
@@ -328,7 +332,10 @@ def test_early_signal_lifecycle(
     ]
 
     assert len(pending_signals) == 1
-    assert pending_signals[0].signal_status == SignalStatus.EARLY
+
+    assert pending_signals[0].signal_status == (
+        SignalStatus.EARLY
+    )
 
     # Final evaluation
     app_main.main()
@@ -364,6 +371,7 @@ def test_failed_final_notification_retried_without_new_signal(
     sample_signal,
     monkeypatch
 ):
+
     early_signal = replace(
         sample_signal,
         signal_status=SignalStatus.EARLY
@@ -422,6 +430,7 @@ def test_orphan_invalidated_signal_is_ignored(
     sample_signal,
     monkeypatch
 ):
+
     signal = replace(
         sample_signal,
         signal_status=SignalStatus.INVALIDATED
@@ -462,6 +471,7 @@ def test_finalized_signal_cannot_return_to_early(
     monkeypatch,
     final_status
 ):
+
     early_signal = replace(
         sample_signal,
         signal_status=SignalStatus.EARLY
@@ -507,6 +517,7 @@ def test_pending_notification_sent_without_new_signal(
     sample_signal,
     monkeypatch
 ):
+
     save_signal(sample_signal, db_path)
 
     scanner = Mock(return_value=[])
@@ -532,11 +543,13 @@ def test_pending_notification_sent_without_new_signal(
 
     notifier.assert_called_once()
 
+
 def test_outdated_notification_is_skipped(
     db_path,
     sample_signal,
     monkeypatch
 ):
+
     early_signal = replace(
         sample_signal,
         signal_status=SignalStatus.EARLY
@@ -589,7 +602,7 @@ def test_outdated_notification_is_skipped(
         notification_queue
     )
 
-    # The outdated early notification must be skipped
+    # The outdated early notification must be skipped.
     app_main.main()
 
     notifier.assert_not_called()
@@ -598,7 +611,7 @@ def test_outdated_notification_is_skipped(
 
     assert record["status"] == "PENDING"
 
-    # Send the current finalized notification
+    # Send the current finalized notification.
     app_main.main()
 
     notifier.assert_called_once()
@@ -632,6 +645,7 @@ def test_intrabar_end_to_end(
     final_price,
     expected_status
 ):
+
     symbol = "TEST.IS"
 
     simulation = {
@@ -655,17 +669,29 @@ def test_intrabar_end_to_end(
         "1mo": "2026-12-01"
     }
 
-    def mock_fetch(symbol, period, interval):
+    # Updated mock signature for Market Data Optimization.
+    def mock_fetch(
+        symbol,
+        period,
+        interval,
+        *,
+        now=None,
+        daily_data=None
+    ):
 
         if (
             interval == target_interval
             and not simulation["data_available"]
         ):
-            raise ValueError("Simulated market data failure")
+
+            raise ValueError(
+                "Simulated market data failure"
+            )
 
         prices = [100.0] * 60
 
         if interval == target_interval:
+
             prices[-1] = simulation["price"]
 
         return pd.DataFrame(
@@ -684,9 +710,10 @@ def test_intrabar_end_to_end(
         )
 
     def mock_get_index_symbols(index):
+
         return [symbol]
 
-    # Preserve the real scanner implementation
+    # Preserve the real scanner implementation.
     original_scan_symbol = scanner_engine.scan_symbol
 
     def scan_symbol_at_test_time(
@@ -752,7 +779,12 @@ def test_intrabar_end_to_end(
     first_message = notifier.call_args_list[0].args[0]
 
     assert "ERKEN SİNYAL" in first_message
-    assert "MUM KAPANIŞI BEKLENİYOR" in first_message
+
+    assert (
+        "MUM KAPANIŞI BEKLENİYOR"
+        in first_message
+    )
+
     assert "Tarama fiyatı: 120.00 TL" in first_message
 
     # 2. Duplicate early signal
@@ -807,9 +839,16 @@ def test_intrabar_end_to_end(
     record = get_signal(identity, db_path)
 
     assert record["id"] == original_id
-    assert record["signal_status"] == expected_status.value
+
+    assert record["signal_status"] == (
+        expected_status.value
+    )
+
     assert record["status"] == "SENT"
-    assert record["price"] == pytest.approx(final_price)
+
+    assert record["price"] == pytest.approx(
+        final_price
+    )
 
     assert notifier.call_count == 2
 
@@ -840,6 +879,7 @@ def test_intrabar_end_to_end(
 
     assert notifier.call_count == 2
 
+
 @pytest.mark.parametrize(
     "configured_index, expected_index",
     [
@@ -856,6 +896,7 @@ def test_main_uses_configured_index(
     configured_index,
     expected_index
 ):
+
     monkeypatch.setenv(
         "BIST_INDEX",
         configured_index

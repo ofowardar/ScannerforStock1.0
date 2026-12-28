@@ -3,15 +3,18 @@ import pandas as pd
 from app.symbol_provider import get_index_symbols
 from app.indicator_engine import calculate_rsi, calculate_macd
 from app.market_data_provider import fetch_yfinance_data
+
 from app.candle_utils import (
     filter_closed_candles,
     get_open_candle
 )
+
 from app.strategy_engine import (
     check_daily_ema_crossover,
     check_weekly_wma_crossover,
     recheck_early_signal
 )
+
 from app.models import Signal, MACDValues, SignalStatus
 
 
@@ -19,7 +22,6 @@ def get_latest_rsi(
     data: pd.DataFrame,
     period: int = 14
 ) -> float | None:
-    """Return the latest valid RSI value."""
 
     if data.empty:
         return None
@@ -39,7 +41,6 @@ def calculate_mtf_rsi(
     weekly_data: pd.DataFrame,
     monthly_data: pd.DataFrame
 ) -> dict[str, float | None]:
-    """Calculate RSI across multiple timeframes."""
 
     return {
         "1D": get_latest_rsi(daily_data),
@@ -51,7 +52,6 @@ def calculate_mtf_rsi(
 def get_latest_macd(
     data: pd.DataFrame
 ) -> MACDValues:
-    """Return the latest MACD values."""
 
     if data.empty:
         return MACDValues()
@@ -84,7 +84,6 @@ def calculate_mtf_macd(
     weekly_data: pd.DataFrame,
     monthly_data: pd.DataFrame
 ) -> dict[str, MACDValues]:
-    """Calculate MACD across multiple timeframes."""
 
     return {
         "1D": get_latest_macd(daily_data),
@@ -99,7 +98,6 @@ def enrich_signals(
     weekly_data: pd.DataFrame,
     monthly_data: pd.DataFrame
 ) -> list[Signal]:
-    """Enrich signals with MTF RSI and MTF MACD."""
 
     if not signals:
         return signals
@@ -118,12 +116,10 @@ def enrich_signals(
 
     for signal in signals:
 
-        # Multi-Timeframe RSI
         signal.rsi_daily = mtf_rsi["1D"]
         signal.rsi_weekly = mtf_rsi["1W"]
         signal.rsi_monthly = mtf_rsi["1M"]
 
-        # Multi-Timeframe MACD
         signal.macd_daily = mtf_macd["1D"]
         signal.macd_weekly = mtf_macd["1W"]
         signal.macd_monthly = mtf_macd["1M"]
@@ -131,29 +127,41 @@ def enrich_signals(
     return signals
 
 
-def fetch_candle_data(
+def fetch_candle_snapshot(
     symbol: str,
     period: str,
     interval: str,
     timeframe: str,
-    now: pd.Timestamp
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Fetch market data and separate closed and intrabar data."""
+    now: pd.Timestamp,
+    daily_data: pd.DataFrame | None = None
+) -> tuple[
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame
+]:
+    """Return closed, intrabar and unfiltered market data."""
 
     try:
+
         data = fetch_yfinance_data(
             symbol=symbol,
             period=period,
-            interval=interval
+            interval=interval,
+            now=now,
+            daily_data=daily_data
         )
 
         if data.empty:
-            raise ValueError("No market data available.")
+            raise ValueError(
+                "No market data available."
+            )
 
         data = data.sort_index()
 
         if data.index.has_duplicates:
-            raise ValueError("Duplicate candle timestamps.")
+            raise ValueError(
+                "Duplicate candle timestamps."
+            )
 
         closed_data = filter_closed_candles(
             data,
@@ -168,17 +176,54 @@ def fetch_candle_data(
         )
 
         if open_candle.empty:
+
             intrabar_data = data.iloc[:0].copy()
+
         else:
+
             intrabar_data = data.copy()
 
-        return closed_data, intrabar_data
+        return (
+            closed_data,
+            intrabar_data,
+            data.copy()
+        )
 
     except Exception as exc:
 
-        print(f"[ERROR] {symbol} | {timeframe}: {exc}")
+        print(
+            f"[ERROR] {symbol} | {timeframe}: {exc}"
+        )
 
-        return pd.DataFrame(), pd.DataFrame()
+        return (
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame()
+        )
+
+
+def fetch_candle_data(
+    symbol: str,
+    period: str,
+    interval: str,
+    timeframe: str,
+    now: pd.Timestamp,
+    daily_data: pd.DataFrame | None = None
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Fetch closed and intrabar candle data."""
+
+    closed_data, intrabar_data, _ = (
+        fetch_candle_snapshot(
+            symbol=symbol,
+            period=period,
+            interval=interval,
+            timeframe=timeframe,
+            now=now,
+            daily_data=daily_data
+        )
+    )
+
+    return closed_data, intrabar_data
 
 
 def fetch_closed_data(
@@ -188,7 +233,6 @@ def fetch_closed_data(
     timeframe: str,
     now: pd.Timestamp
 ) -> pd.DataFrame:
-    """Fetch only closed market data."""
 
     closed_data, _ = fetch_candle_data(
         symbol=symbol,
@@ -206,15 +250,20 @@ def scan_symbol(
     now: pd.Timestamp | None = None,
     pending_signals: list[Signal] | None = None
 ) -> list[Signal]:
-    """Scan a symbol and re-evaluate pending early signals."""
 
     if now is None:
+
         now = pd.Timestamp.now(tz="UTC")
+
     else:
+
         now = pd.Timestamp(now)
 
     if now.tzinfo is None:
-        raise ValueError("Current time must be timezone-aware.")
+
+        raise ValueError(
+            "Current time must be timezone-aware."
+        )
 
     now = now.tz_convert("UTC")
 
@@ -227,8 +276,12 @@ def scan_symbol(
     final_signals: list[Signal] = []
     early_signals: list[Signal] = []
 
-    # Fetch daily data
-    daily_closed, daily_intrabar = fetch_candle_data(
+    # Fetch daily data only once.
+    (
+        daily_closed,
+        daily_intrabar,
+        daily_snapshot
+    ) = fetch_candle_snapshot(
         symbol=symbol,
         period="1y",
         interval="1d",
@@ -236,27 +289,28 @@ def scan_symbol(
         now=now
     )
 
-    # Fetch weekly data
+    # Reuse daily snapshot for weekly reconstruction.
     weekly_closed, weekly_intrabar = fetch_candle_data(
         symbol=symbol,
         period="2y",
         interval="1wk",
         timeframe="1W",
-        now=now
+        now=now,
+        daily_data=daily_snapshot
     )
 
-    # Abort if no evaluable primary data exists
     if (
         daily_closed.empty
         and daily_intrabar.empty
         and weekly_closed.empty
         and weekly_intrabar.empty
     ):
+
         raise ValueError(
             f"No daily or weekly data available for {symbol}"
         )
 
-    # Evaluate confirmed daily signals
+    # Confirmed daily signals
     if not daily_closed.empty:
 
         signal = check_daily_ema_crossover(
@@ -266,9 +320,10 @@ def scan_symbol(
         )
 
         if signal is not None:
+
             final_signals.append(signal)
 
-    # Evaluate confirmed weekly signals
+    # Confirmed weekly signals
     if not weekly_closed.empty:
 
         signal = check_weekly_wma_crossover(
@@ -278,9 +333,10 @@ def scan_symbol(
         )
 
         if signal is not None:
+
             final_signals.append(signal)
 
-    # Evaluate early daily signals
+    # Early daily signals
     if not daily_intrabar.empty:
 
         signal = check_daily_ema_crossover(
@@ -290,9 +346,10 @@ def scan_symbol(
         )
 
         if signal is not None:
+
             early_signals.append(signal)
 
-    # Evaluate early weekly signals
+    # Early weekly signals
     if not weekly_intrabar.empty:
 
         signal = check_weekly_wma_crossover(
@@ -302,9 +359,9 @@ def scan_symbol(
         )
 
         if signal is not None:
+
             early_signals.append(signal)
 
-    # Identify pending signal candles
     pending_keys = {
         (
             signal.strategy,
@@ -314,7 +371,6 @@ def scan_symbol(
         for signal in pending_signals
     }
 
-    # Pending signals must use the dedicated recheck process
     final_signals = [
         signal for signal in final_signals
         if (
@@ -324,13 +380,12 @@ def scan_symbol(
         ) not in pending_keys
     ]
 
-    # Map closed data to timeframes
     closed_data_map = {
         "1D": daily_closed,
         "1W": weekly_closed
     }
 
-    # Re-evaluate existing early signals
+    # Recheck existing early signals.
     for pending_signal in pending_signals:
 
         closed_data = closed_data_map.get(
@@ -338,6 +393,7 @@ def scan_symbol(
         )
 
         if closed_data is None or closed_data.empty:
+
             continue
 
         result = recheck_early_signal(
@@ -346,22 +402,23 @@ def scan_symbol(
         )
 
         if result is not None:
+
             final_signals.append(result)
 
-    # Skip monthly request if no signals exist
     if not final_signals and not early_signals:
+
         return []
 
-    # Fetch monthly data only when necessary
+    # Reuse the same daily snapshot for monthly data.
     monthly_closed, monthly_intrabar = fetch_candle_data(
         symbol=symbol,
         period="5y",
         interval="1mo",
         timeframe="1M",
-        now=now
+        now=now,
+        daily_data=daily_snapshot
     )
 
-    # Enrich finalized signals with closed data
     final_signals = enrich_signals(
         final_signals,
         daily_closed,
@@ -369,7 +426,6 @@ def scan_symbol(
         monthly_closed
     )
 
-    # Resolve latest evaluable data
     daily_latest = (
         daily_intrabar
         if not daily_intrabar.empty
@@ -388,7 +444,6 @@ def scan_symbol(
         else monthly_closed
     )
 
-    # Enrich early signals with latest data
     early_signals = enrich_signals(
         early_signals,
         daily_latest,
@@ -403,7 +458,6 @@ def scan_index(
     index: str,
     pending_signals: list[Signal] | None = None
 ) -> list[Signal]:
-    """Scan an index and re-evaluate pending early signals."""
 
     symbols = get_index_symbols(index)
 
@@ -412,6 +466,7 @@ def scan_index(
     for signal in pending_signals or []:
 
         if signal.signal_status != SignalStatus.EARLY:
+
             continue
 
         pending_by_symbol.setdefault(
@@ -419,7 +474,6 @@ def scan_index(
             []
         ).append(signal)
 
-    # Include symbols with unfinished signal lifecycles
     symbols = list(
         dict.fromkeys(
             list(symbols) + list(pending_by_symbol)
@@ -436,7 +490,9 @@ def scan_index(
 
     for i, symbol in enumerate(symbols, start=1):
 
-        print(f"[{i}/{total_symbols}] Scanning {symbol}...")
+        print(
+            f"[{i}/{total_symbols}] Scanning {symbol}..."
+        )
 
         try:
 
@@ -468,7 +524,12 @@ def scan_index(
 
     print("\nScan Summary")
     print(f"Total symbols: {total_symbols}")
-    print(f"Successful scans: {total_symbols - len(failed_symbols)}")
+
+    print(
+        f"Successful scans: "
+        f"{total_symbols - len(failed_symbols)}"
+    )
+
     print(f"Failed scans: {len(failed_symbols)}")
     print(f"Total signals: {len(all_signals)}")
 
@@ -477,6 +538,7 @@ def scan_index(
         print("\nFailed symbols:")
 
         for symbol, error in failed_symbols.items():
+
             print(f"- {symbol}: {error}")
 
     return all_signals
