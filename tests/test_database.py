@@ -321,3 +321,228 @@ def test_database_default_signal_status(tmp_path):
 
     assert row["signal_status"] == "CONFIRMED"
     assert row["status"] == "PENDING"
+
+
+# =====================================================
+# SIGNAL LOOKBACK DATABASE MIGRATION TESTS
+# =====================================================
+
+
+def test_lookback_migration_preserves_existing_records(
+    tmp_path
+):
+
+    db_path = tmp_path / "scanner.db"
+
+    # Representative v1.0.1 database schema.
+    with get_connection(db_path) as connection:
+
+        connection.execute("""
+            CREATE TABLE signals (
+
+                id INTEGER PRIMARY KEY,
+
+                symbol TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                candle_date TEXT NOT NULL,
+
+                price REAL NOT NULL,
+
+                rsi_daily REAL,
+                rsi_weekly REAL,
+                rsi_monthly REAL,
+
+                macd_daily REAL,
+                macd_weekly REAL,
+                macd_monthly REAL,
+
+                histogram_daily REAL,
+                histogram_weekly REAL,
+                histogram_monthly REAL,
+
+                status TEXT NOT NULL DEFAULT 'PENDING',
+
+                created_at TEXT NOT NULL
+                    DEFAULT CURRENT_TIMESTAMP,
+
+                sent_at TEXT,
+
+                signal_status TEXT NOT NULL
+                    DEFAULT 'CONFIRMED',
+
+                UNIQUE (
+                    symbol,
+                    strategy,
+                    timeframe,
+                    candle_date
+                )
+            )
+        """)
+
+        connection.executemany("""
+            INSERT INTO signals (
+                symbol,
+                strategy,
+                timeframe,
+                candle_date,
+                price,
+                signal_status,
+                status,
+                sent_at
+            )
+
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+
+        """, [
+            (
+                "THYAO.IS",
+                "EMA_5_21_CROSSOVER",
+                "1D",
+                "2026-12-25T00:00:00",
+                330.0,
+                "CONFIRMED",
+                "SENT",
+                "2026-12-25T18:30:00"
+            ),
+            (
+                "ISCTR.IS",
+                "WMA_20_CROSSOVER",
+                "1W",
+                "2026-12-28T00:00:00",
+                13.60,
+                "EARLY",
+                "PENDING",
+                None
+            ),
+            (
+                "ASELS.IS",
+                "EMA_5_21_CROSSOVER",
+                "1D",
+                "2026-12-25T00:00:00",
+                200.0,
+                "INVALIDATED",
+                "FAILED",
+                None
+            )
+        ])
+
+        old_records = [
+            dict(row)
+            for row in connection.execute("""
+                SELECT *
+                FROM signals
+                ORDER BY id
+            """).fetchall()
+        ]
+
+    initialize_database(db_path)
+
+    # Migration must remain idempotent.
+    initialize_database(db_path)
+
+    with get_connection(db_path) as connection:
+
+        records = connection.execute("""
+            SELECT *
+            FROM signals
+            ORDER BY id
+        """).fetchall()
+
+        columns = connection.execute(
+            "PRAGMA table_info(signals)"
+        ).fetchall()
+
+    assert len(records) == len(old_records)
+
+    for old_record, record in zip(
+        old_records,
+        records
+    ):
+
+        for key, value in old_record.items():
+
+            assert record[key] == value
+
+        assert record["signal_age"] is None
+        assert record["current_price"] is None
+        assert record["is_valid"] is None
+
+    for field in (
+        "signal_age",
+        "current_price",
+        "is_valid"
+    ):
+
+        assert sum(
+            column["name"] == field
+            for column in columns
+        ) == 1
+
+
+def test_lookback_columns_default_to_null(tmp_path):
+
+    db_path = tmp_path / "scanner.db"
+
+    initialize_database(db_path)
+
+    signal = Signal(
+        symbol="TEST.IS",
+        strategy="EMA_5_21_CROSSOVER",
+        timeframe="1D",
+        price=100.0,
+        candle_date=datetime(2026, 12, 28)
+    )
+
+    assert save_signal(signal, db_path) is True
+
+    record = get_signal(signal, db_path)
+
+    assert record["signal_age"] is None
+    assert record["current_price"] is None
+    assert record["is_valid"] is None
+
+
+@pytest.mark.parametrize(
+    "column, value",
+    [
+        ("signal_age", -1),
+        ("signal_age", 1.5),
+        ("current_price", 0.0),
+        ("current_price", -10.0),
+        ("current_price", float("inf")),
+        ("is_valid", 2)
+    ]
+)
+def test_lookback_database_constraints(
+    tmp_path,
+    column,
+    value
+):
+
+    db_path = tmp_path / "scanner.db"
+
+    initialize_database(db_path)
+
+    signal = Signal(
+        symbol="TEST.IS",
+        strategy="EMA_5_21_CROSSOVER",
+        timeframe="1D",
+        price=100.0,
+        candle_date=datetime(2026, 12, 28)
+    )
+
+    save_signal(signal, db_path)
+
+    with pytest.raises(sqlite3.IntegrityError):
+
+        with get_connection(db_path) as connection:
+
+            connection.execute(
+                f"UPDATE signals SET {column} = ?",
+                (value,)
+            )
+
+    record = get_signal(signal, db_path)
+
+    assert record[column] is None

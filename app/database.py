@@ -1,4 +1,5 @@
 import sqlite3
+
 from pathlib import Path
 from contextlib import contextmanager
 from typing import Iterator
@@ -32,14 +33,19 @@ def get_connection(
     connection.row_factory = sqlite3.Row
 
     try:
+
         yield connection
+
         connection.commit()
 
     except Exception:
+
         connection.rollback()
+
         raise
 
     finally:
+
         connection.close()
 
 
@@ -53,21 +59,89 @@ def migrate_signal_status(
     ).fetchall()
 
     column_names = {
-        column["name"] for column in columns
+        column["name"]
+        for column in columns
     }
 
     if "signal_status" not in column_names:
 
         connection.execute("""
             ALTER TABLE signals
+
             ADD COLUMN signal_status TEXT NOT NULL
+
             DEFAULT 'CONFIRMED'
+
             CHECK (
                 signal_status IN (
                     'EARLY',
                     'CONFIRMED',
                     'INVALIDATED'
                 )
+            )
+        """)
+
+
+def migrate_signal_lookback(
+    connection: sqlite3.Connection
+) -> None:
+    """Add signal lookback and validity fields."""
+
+    columns = connection.execute(
+        "PRAGMA table_info(signals)"
+    ).fetchall()
+
+    column_names = {
+        column["name"]
+        for column in columns
+    }
+
+    if "signal_age" not in column_names:
+
+        connection.execute("""
+            ALTER TABLE signals
+
+            ADD COLUMN signal_age INTEGER
+
+            CHECK (
+                signal_age IS NULL
+                OR (
+                    typeof(signal_age) = 'integer'
+                    AND signal_age >= 0
+                )
+            )
+        """)
+
+    if "current_price" not in column_names:
+
+        connection.execute("""
+            ALTER TABLE signals
+
+            ADD COLUMN current_price REAL
+
+            CHECK (
+                current_price IS NULL
+                OR (
+                    typeof(current_price) IN (
+                        'integer',
+                        'real'
+                    )
+                    AND current_price > 0
+                    AND (current_price - current_price) IS NOT NULL
+                )
+            )
+        """)
+
+    if "is_valid" not in column_names:
+
+        connection.execute("""
+            ALTER TABLE signals
+
+            ADD COLUMN is_valid INTEGER
+
+            CHECK (
+                is_valid IS NULL
+                OR is_valid IN (0, 1)
             )
         """)
 
@@ -83,6 +157,7 @@ def initialize_database(
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS signals (
+
                 id INTEGER PRIMARY KEY,
 
                 symbol TEXT NOT NULL,
@@ -128,6 +203,34 @@ def initialize_database(
                         )
                     ),
 
+                signal_age INTEGER
+                    CHECK (
+                        signal_age IS NULL
+                        OR (
+                            typeof(signal_age) = 'integer'
+                            AND signal_age >= 0
+                        )
+                    ),
+
+                current_price REAL
+                    CHECK (
+                        current_price IS NULL
+                        OR (
+                            typeof(current_price) IN (
+                                'integer',
+                                'real'
+                            )
+                            AND current_price > 0
+                            AND (current_price - current_price) IS NOT NULL
+                        )
+                    ),
+
+                is_valid INTEGER
+                    CHECK (
+                        is_valid IS NULL
+                        OR is_valid IN (0, 1)
+                    ),
+
                 UNIQUE (
                     symbol,
                     strategy,
@@ -138,3 +241,5 @@ def initialize_database(
         """)
 
         migrate_signal_status(connection)
+
+        migrate_signal_lookback(connection)
