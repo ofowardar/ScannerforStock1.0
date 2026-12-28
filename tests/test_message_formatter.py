@@ -2,13 +2,20 @@ from datetime import datetime
 
 import pytest
 
-from app.models import Signal, MACDValues, SignalStatus
+from app.models import (
+    Signal,
+    MACDValues,
+    SignalStatus
+)
 
 from app.message_formatter import (
     format_rsi,
     format_macd_status,
     format_macd,
-    format_signal_message
+    format_signal_message,
+    format_signal_age,
+    format_signal_validity,
+    format_price_change
 )
 
 
@@ -114,6 +121,7 @@ def test_format_daily_ema_signal():
 
     assert "EMA(5/21) YUKARI KESİŞİM" in message
     assert "#THYAO | 1D (GÜNLÜK)" in message
+
     assert "337.25 TL" in message
     assert "25.12.2026" in message
     assert "⚫ Yetersiz veri" in message
@@ -148,6 +156,7 @@ def test_format_signal_status(
     expected_candle,
     expected_price
 ):
+
     signal = Signal(
         symbol="ISCTR.IS",
         strategy="WMA_20_CROSSOVER",
@@ -215,6 +224,7 @@ def test_format_timeframe_and_candle_date(
     expected_timeframe,
     expected_date
 ):
+
     signal = Signal(
         symbol="THYAO.IS",
         strategy="TEST_STRATEGY",
@@ -250,3 +260,264 @@ def test_format_unknown_strategy_and_timeframe():
 
     assert "CUSTOM_STRATEGY" in message
     assert "#TEST | CUSTOM" in message
+
+
+# =====================================================
+# SIGNAL AGE FORMATTING TESTS
+# =====================================================
+
+
+@pytest.mark.parametrize(
+    "signal_age, expected",
+    [
+        (None, "Bilinmiyor"),
+        (0, "Bu mumda"),
+        (1, "1 mum önce"),
+        (2, "2 mum önce")
+    ]
+)
+def test_format_signal_age(
+    signal_age,
+    expected
+):
+
+    assert format_signal_age(signal_age) == expected
+
+
+# =====================================================
+# SIGNAL VALIDITY FORMATTING TESTS
+# =====================================================
+
+
+@pytest.mark.parametrize(
+    "is_valid, expected",
+    [
+        (
+            True,
+            "🟢 SİNYAL KOŞULU DEVAM EDİYOR"
+        ),
+        (
+            False,
+            "🔴 SİNYAL KOŞULU BOZULDU"
+        ),
+        (
+            None,
+            "⚪ GÜNCEL KOŞUL DOĞRULANAMADI"
+        )
+    ]
+)
+def test_format_signal_validity(
+    is_valid,
+    expected
+):
+
+    assert (
+        format_signal_validity(is_valid)
+        == expected
+    )
+
+
+# =====================================================
+# PRICE CHANGE FORMATTING TESTS
+# =====================================================
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (
+            5.0,
+            "📈 Kesişimden itibaren değişim: +%5.00"
+        ),
+        (
+            -5.0,
+            "📉 Kesişimden itibaren değişim: -%5.00"
+        ),
+        (
+            0.0,
+            "⚪ Kesişimden itibaren değişim: %0.00"
+        ),
+        (
+            None,
+            "⚪ Kesişimden itibaren değişim: Bilinmiyor"
+        ),
+        (
+            float("inf"),
+            "⚪ Kesişimden itibaren değişim: Bilinmiyor"
+        ),
+        (
+            -0.001,
+            "⚪ Kesişimden itibaren değişim: %0.00"
+        )
+    ]
+)
+def test_format_price_change(
+    value,
+    expected
+):
+
+    assert format_price_change(value) == expected
+
+
+# =====================================================
+# SIGNAL LOOKBACK MESSAGE INTEGRATION TESTS
+# =====================================================
+
+
+@pytest.mark.parametrize(
+    "signal_age, expected_age",
+    [
+        (0, "Bu mumda"),
+        (1, "1 mum önce"),
+        (2, "2 mum önce")
+    ]
+)
+def test_format_confirmed_signal_with_lookback(
+    signal_age,
+    expected_age
+):
+
+    signal = Signal(
+        symbol="THYAO.IS",
+        strategy="EMA_5_21_CROSSOVER",
+        timeframe="1D",
+        price=100.0,
+        candle_date=datetime(2026, 12, 24),
+        signal_status=SignalStatus.CONFIRMED,
+        signal_age=signal_age,
+        current_price=110.0,
+        is_valid=True
+    )
+
+    message = format_signal_message(signal)
+
+    assert "ONAYLANMIŞ SİNYAL" in message
+    assert "KAPANIŞ ONAYLANDI" in message
+
+    assert (
+        "SİNYAL KOŞULU DEVAM EDİYOR"
+        in message
+    )
+
+    assert (
+        f"Kesişim: {expected_age}"
+        in message
+    )
+
+    if signal_age == 0:
+
+        assert "Kapanış fiyatı: 100.00 TL" in message
+
+    else:
+
+        assert "Kesişim fiyatı: 100.00 TL" in message
+
+    assert "Tarama fiyatı: 110.00 TL" in message
+
+    assert (
+        "Kesişimden itibaren değişim: +%10.00"
+        in message
+    )
+
+
+def test_format_invalidated_signal_with_lookback():
+
+    signal = Signal(
+        symbol="THYAO.IS",
+        strategy="EMA_5_21_CROSSOVER",
+        timeframe="1D",
+        price=100.0,
+        candle_date=datetime(2026, 12, 28),
+        signal_status=SignalStatus.INVALIDATED,
+        signal_age=0,
+        current_price=100.0,
+        is_valid=False
+    )
+
+    message = format_signal_message(signal)
+
+    assert "GEÇERSİZ SİNYAL" in message
+
+    assert (
+        "SİNYAL KOŞULU BOZULDU"
+        in message
+    )
+
+    assert "Sinyal yaşı: Bu mumda" in message
+
+    assert "Kapanış fiyatı: 100.00 TL" in message
+
+    assert "Kesişimden itibaren değişim" not in message
+
+    assert "KAPANIŞ ONAYLANDI" not in message
+
+
+def test_format_early_signal_with_lookback():
+
+    signal = Signal(
+        symbol="THYAO.IS",
+        strategy="EMA_5_21_CROSSOVER",
+        timeframe="1D",
+        price=120.0,
+        candle_date=datetime(2026, 12, 28),
+        signal_status=SignalStatus.EARLY,
+        signal_age=0,
+        current_price=120.0,
+        is_valid=True
+    )
+
+    message = format_signal_message(signal)
+
+    assert "ERKEN SİNYAL" in message
+
+    assert "MUM KAPANIŞI BEKLENİYOR" in message
+
+    assert "Kesişim: Bu mumda" in message
+
+    assert "Tarama fiyatı: 120.00 TL" in message
+
+    assert message.count("Tarama fiyatı:") == 1
+
+    assert "Kapanış fiyatı" not in message
+
+    assert (
+        "Kesişimden itibaren değişim: %0.00"
+        in message
+    )
+
+
+def test_format_signal_unknown_lookback_metadata():
+
+    signal = Signal(
+        symbol="THYAO.IS",
+        strategy="EMA_5_21_CROSSOVER",
+        timeframe="1D",
+        price=100.0,
+        candle_date=datetime(2026, 12, 28)
+    )
+
+    message = format_signal_message(signal)
+
+    assert (
+        "GÜNCEL KOŞUL DOĞRULANAMADI"
+        in message
+    )
+
+    assert "Kesişim: Bilinmiyor" in message
+
+    assert (
+        "Tarama fiyatı: ⚫ Yetersiz veri"
+        in message
+    )
+
+    assert (
+        "Kesişimden itibaren değişim: Bilinmiyor"
+        in message
+    )
+
+    assert "Kapanış fiyatı: 100.00 TL" in message
+
+    assert (
+        "kayıtlı değerlendirmeye aittir"
+        in message
+    )
