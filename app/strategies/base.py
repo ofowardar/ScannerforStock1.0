@@ -63,7 +63,7 @@ class StrategyEvaluation:
 class BaseStrategy(ABC):
     """Common interface for all trading strategies."""
 
-    
+
 
     strategy_id: ClassVar[str]
 
